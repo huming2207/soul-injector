@@ -470,6 +470,14 @@ namespace qjs_binder
         xSemaphoreTake(g.loop_lock, portMAX_DELAY);
         g.loop = loop;
         g.alive = true;
+        // A stop that came before the loop was up found none to stop, and its
+        // owner now waits for this runtime to end without serving it: a module
+        // started anyway would wait on the owner. stop_wanted is set before
+        // stop_loop() takes the lock, so one side or the other sees it.
+        const bool stopped = g.stop_wanted.load();
+        if (stopped) {
+            qjs_esp_loop_stop(loop);
+        }
         xSemaphoreGive(g.loop_lock);
 
         g.results = JS_UNDEFINED;
@@ -480,7 +488,9 @@ namespace qjs_binder
         for (auto &fn : g.watch_fn) {
             fn = JS_UNDEFINED;
         }
-        if (kind != FIRST_NONE) {
+        if (stopped) {
+            heap_caps_free(blob); // the token is answered "script stopped" below
+        } else if (kind != FIRST_NONE) {
             start_job(ctx, kind, token, blob, len);
         }
 

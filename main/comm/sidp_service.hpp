@@ -11,6 +11,7 @@
 
 #include <esp_err.h>
 #include <esp_pm.h>
+#include <esp_transport.h>
 #include <manage.pb.h>
 #include <pb.h>
 #include <sidp_defs.hpp>
@@ -73,6 +74,8 @@ private:
 
     static void task_handler(void *ctx);
     esp_err_t start_network();
+    esp_err_t start_websocket(esp_transport_handle_t tcp, esp_transport_handle_t ws_layer);
+    void abandon_network();
     bool serve_network();
     void keep_network_connected();
     bool other_link_wins(sidp::transport_intf &serving);

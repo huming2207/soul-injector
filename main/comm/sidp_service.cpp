@@ -145,10 +145,7 @@ esp_err_t sidp_service::start_network()
     ret = esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "net", &net_pm_lock);
     ret = ret ?: wifi.init(net_cfg.wifi_ssid, net_cfg.wifi_password);
     if (ret != ESP_OK) {
-        if (net_pm_lock != nullptr) {
-            esp_pm_lock_delete(net_pm_lock);
-            net_pm_lock = nullptr;
-        }
+        abandon_network();
         return ret;
     }
 
@@ -156,12 +153,37 @@ esp_err_t sidp_service::start_network()
     // socket and turn Nagle's algorithm off on it.
     esp_transport_handle_t tcp = esp_transport_tcp_init();
     esp_transport_handle_t ws_layer = tcp != nullptr ? esp_transport_ws_init(tcp) : nullptr;
-    if (ws_layer == nullptr) {
+    ret = ws_layer != nullptr ? start_websocket(tcp, ws_layer) : ESP_ERR_NO_MEM;
+    if (ret != ESP_OK) {
+        // Nothing keeps them now: the client never frees a transport it was
+        // given, and the WebSocket layer doesn't free its TCP one
+        if (ws_layer != nullptr) {
+            esp_transport_destroy(ws_layer);
+        }
         if (tcp != nullptr) {
             esp_transport_destroy(tcp);
         }
-        return ESP_ERR_NO_MEM;
+        abandon_network();
+        return ret;
     }
+
+    net_started = true;
+    ESP_LOGI(TAG, "start_network: server %s, device ID %s", net_cfg.server_url, device_id);
+    return ESP_OK;
+}
+
+// A start that failed part way: WiFi off and the lock gone, as if never started
+void sidp_service::abandon_network()
+{
+    wifi.deinit();
+    if (net_pm_lock != nullptr) {
+        esp_pm_lock_delete(net_pm_lock);
+        net_pm_lock = nullptr;
+    }
+}
+
+esp_err_t sidp_service::start_websocket(esp_transport_handle_t tcp, esp_transport_handle_t ws_layer)
+{
     esp_transport_keep_alive_t keep_alive = {
         .keep_alive_enable = true,
         .keep_alive_idle = KEEP_ALIVE_IDLE_SEC,
@@ -178,10 +200,8 @@ esp_err_t sidp_service::start_network()
     ws_layer_cfg.ws_path = path != nullptr ? path : "/";
     ws_layer_cfg.headers = ws_headers;
     ws_layer_cfg.propagate_control_frames = true; // As the client sets for its own transport
-    ret = esp_transport_ws_set_config(ws_layer, &ws_layer_cfg);
+    esp_err_t ret = esp_transport_ws_set_config(ws_layer, &ws_layer_cfg);
     if (ret != ESP_OK) {
-        esp_transport_destroy(ws_layer);
-        esp_transport_destroy(tcp);
         return ret;
     }
 
@@ -191,14 +211,7 @@ esp_err_t sidp_service::start_network()
     ws_cfg.ext_transport = ws_layer;
     ws_cfg.network_timeout_ms = NET_TIMEOUT_MS;
     ws_cfg.pingpong_timeout_sec = PONG_TIMEOUT_SEC;
-    ret = sidp::websocket_transport::instance().init(ws_cfg);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-
-    net_started = true;
-    ESP_LOGI(TAG, "start_network: server %s, device ID %s", net_cfg.server_url, device_id);
-    return ESP_OK;
+    return sidp::websocket_transport::instance().init(ws_cfg); // on failure it has let go of ws_layer
 }
 
 bool sidp_service::serve_network()

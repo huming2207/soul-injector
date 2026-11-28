@@ -554,10 +554,11 @@ namespace qjs_binder
             esp_err_t over;
             while ((over = expired(until, cancelled)) == ESP_OK) {
                 // Read again after expired(): it may be past by now, and a
-                // negative count would become a 49-day uint32_t delay
-                int64_t left_ms = (until - now_us()) / 1000;
-                if (left_ms > 0) {
-                    vTaskDelay(ms_ticks(left_ms < CANCEL_POLL_MS ? left_ms : CANCEL_POLL_MS));
+                // negative count would become a 49-day uint32_t delay. Under a
+                // millisecond left sleeps a tick (ms_ticks(0)), not a busy wait.
+                int64_t left_us = until - now_us();
+                if (left_us > 0) {
+                    vTaskDelay(ms_ticks(std::min<int64_t>(left_us / 1000, CANCEL_POLL_MS)));
                 }
             }
             if (over == ESP_ERR_NOT_FINISHED) {

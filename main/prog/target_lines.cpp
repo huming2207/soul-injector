@@ -7,7 +7,7 @@
 #include <swd_host.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <atomic>
+#include <freertos/semphr.h>
 
 static const constexpr gpio_num_t SWITCH_PIN = static_cast<gpio_num_t>(CONFIG_SI_TARGET_SWITCH_PIN);
 
@@ -103,13 +103,19 @@ void target_lines::set_swdio_pulldowns(bool enable)
 static esp_pm_lock_handle_t hold_pm_lock;
 static bool hold_pm_held;
 // The flasher (a run) and the SIDP task (attach, trap) both end the hold: only
-// the first one may, or the second would isolate lines the first just connected.
-static std::atomic<bool> hold_active;
+// the first one may, and the second must wait for it to finish, or it would
+// connect the lines and then have the first isolate them under its run.
+static StaticSemaphore_t hold_lock_buf;
+static SemaphoreHandle_t hold_lock; // made with the hold, at boot before any task
+static bool hold_active;
 
 void target_lines::hold_reset_from_boot()
 {
     if (hold_pm_lock != nullptr || esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "si_hold", &hold_pm_lock) == ESP_OK) {
         hold_pm_held = esp_pm_lock_acquire(hold_pm_lock) == ESP_OK;
+    }
+    if (hold_lock == nullptr) {
+        hold_lock = xSemaphoreCreateMutexStatic(&hold_lock_buf);
     }
     hold_active = true;
     swd_hold_reset(true); // nRST asserted before the switch connects it
@@ -124,9 +130,15 @@ void target_lines::hold_reset_from_boot()
 
 void target_lines::end_boot_hold()
 {
-    if (!hold_active.exchange(false)) {
-        return; // no hold, or another task ended it
+    if (hold_lock == nullptr) {
+        return; // no hold since boot
     }
+    xSemaphoreTake(hold_lock, portMAX_DELAY);
+    if (!hold_active) {
+        xSemaphoreGive(hold_lock);
+        return; // another task ended it, and is done with the lines
+    }
+    hold_active = false;
     // An attach under reset ends the hold itself (swd_connect_under_reset)
     // and owns the lines then; otherwise nRST is released here.
     if (swd_reset_held()) {
@@ -138,4 +150,5 @@ void target_lines::end_boot_hold()
         esp_pm_lock_release(hold_pm_lock);
         hold_pm_held = false;
     }
+    xSemaphoreGive(hold_lock);
 }

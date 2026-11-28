@@ -569,8 +569,11 @@ namespace qjs_binder::priv
         JSValue p = JS_IsException(data) || JS_IsException(ok) || JS_IsException(bad) ? JS_EXCEPTION
                                                                                       : JS_PromiseThen(ctx, r, ok, bad);
         if (JS_IsException(p)) {
-            JS_FreeValue(ctx, JS_GetException(ctx));
-            send_verdict(m, V_HOLD, H_THREW);
+            JSValue e = JS_GetException(ctx);
+            if (!ends_runtime(e)) { // else the owner sees the runtime end
+                send_verdict(m, V_HOLD, H_THREW);
+            }
+            JS_FreeValue(ctx, e);
         }
         JS_FreeValue(ctx, p);
         JS_FreeValue(ctx, ok);

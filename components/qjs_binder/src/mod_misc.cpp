@@ -64,7 +64,7 @@ namespace qjs_binder::priv
         const char *last = g.results_json[0] ? g.results_json : "{}";
         g.results = JS_ParseJSON(ctx, last, strlen(last), "<results>");
         if (JS_IsException(g.results)) {
-            JS_FreeValue(ctx, JS_GetException(ctx));
+            drop_exception(ctx);
             g.results = JS_NewObject(ctx);
         }
         JS_Throw(ctx, e);

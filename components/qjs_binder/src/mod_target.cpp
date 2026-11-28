@@ -165,11 +165,11 @@ namespace qjs_binder::priv
             *len = n;
             return 0;
         }
-        JS_FreeValue(ctx, JS_GetException(ctx)); // maybe an ArrayBuffer
+        drop_exception(ctx); // maybe an ArrayBuffer
         uint8_t *base = JS_GetArrayBuffer(ctx, len, v);
         if (!base) {
             // Plain arrays are refused on purpose: a number per byte costs far more RAM.
-            JS_FreeValue(ctx, JS_GetException(ctx));
+            drop_exception(ctx);
             JS_ThrowTypeError(ctx, "bytes must be a Uint8Array or an ArrayBuffer (not a plain array: use new Uint8Array([...]))");
             return -1;
         }
@@ -330,8 +330,18 @@ namespace qjs_binder::priv
         if (no_value) {
             v = JS_GetException(ctx); // reject with that, not with the JS_EXCEPTION marker
         }
+        if (no_value && ends_runtime(v)) {
+            // Out of memory stops the runtime: a script mustn't catch it as a rejection
+            JS_FreeValue(ctx, v);
+            JS_FreeValue(ctx, s.resolve);
+            JS_FreeValue(ctx, s.reject);
+            return;
+        }
         bool ok = s.ret == ESP_OK && !s.why[0] && !no_value;
         JSValue r = JS_Call(ctx, ok ? s.resolve : s.reject, JS_UNDEFINED, 1, &v);
+        if (JS_IsException(r)) {
+            drop_exception(ctx); // out of memory queueing the reactions: nothing left pending on ctx
+        }
         JS_FreeValue(ctx, r);
         JS_FreeValue(ctx, v);
         JS_FreeValue(ctx, s.resolve);

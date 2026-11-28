@@ -380,8 +380,11 @@ namespace qjs_binder
         // Handlers that failed to allocate would be taken as none: no result, ever
         JSValue p = JS_IsException(ok) || JS_IsException(bad) ? JS_EXCEPTION : JS_PromiseThen(ctx, r, ok, bad);
         if (JS_IsException(p)) {
-            JS_FreeValue(ctx, JS_GetException(ctx));
-            result_text(token, script_outcome::error, "out of memory");
+            JSValue e = JS_GetException(ctx);
+            if (!ends_runtime(e)) { // else the runtime's end answers
+                result_text(token, script_outcome::error, "out of memory");
+            }
+            JS_FreeValue(ctx, e);
         }
         JS_FreeValue(ctx, p);
         JS_FreeValue(ctx, ok);

@@ -220,9 +220,12 @@ namespace qjs_binder
         // would never be seen to settle
         JSValue p = JS_IsException(ok) || JS_IsException(bad) ? JS_EXCEPTION : JS_PromiseThen(ctx, r, ok, bad);
         if (JS_IsException(p)) {
-            JS_FreeValue(ctx, JS_GetException(ctx));
-            set_err("out of memory");
-            finish(ctx, ESP_ERR_NO_MEM);
+            JSValue e = JS_GetException(ctx);
+            if (!ends_runtime(e)) { // else run_script() answers when the loop returns, as in settle()
+                set_err("out of memory");
+                finish(ctx, ESP_ERR_NO_MEM);
+            }
+            JS_FreeValue(ctx, e);
         }
         JS_FreeValue(ctx, p);
         JS_FreeValue(ctx, ok);

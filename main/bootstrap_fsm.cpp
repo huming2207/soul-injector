@@ -83,6 +83,7 @@ esp_err_t bootstrap_fsm::init()
     // No stored job is fine: the host pushes one over SIDP.
     asset_store::remove_stale_uploads();
     fw_asset_manager::instance()->init();
+    qjs_binder::js_host::instance()->set_ui(&script_ui);
     esp_err_t js_ret = qjs_binder::js_host::instance()->init();
     if (js_ret != ESP_OK && js_ret != ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGE(TAG, "Job scripts unavailable: 0x%x %s", js_ret, esp_err_to_name(js_ret));
@@ -343,6 +344,43 @@ void bootstrap_fsm::show_auto_run_refused()
     } else {
         ESP_LOGI(TAG, "Target connected, no automatic job armed");
     }
+}
+
+const qjs_binder::ui_hooks bootstrap_fsm::script_ui = {
+    script_ui_show,
+    script_ui_progress,
+    script_ui_clear,
+};
+
+bool bootstrap_fsm::script_ui_show(const qjs_binder::ui_screen &screen, char *why, size_t why_len)
+{
+    static_assert(sizeof(ui_model::title) > qjs_binder::UI_CAPTION_MAX, "a caption must fit the model");
+    static_assert(sizeof(ui_model::detail) > qjs_binder::UI_DETAIL_MAX, "a detail must fit the model");
+    ui_screens::script_level level = ui_screens::script_level::normal;
+    switch (screen.level) {
+    case qjs_binder::ui_level::attention:
+        level = ui_screens::script_level::attention;
+        break;
+    case qjs_binder::ui_level::error:
+        level = ui_screens::script_level::error;
+        break;
+    case qjs_binder::ui_level::done:
+        level = ui_screens::script_level::done;
+        break;
+    case qjs_binder::ui_level::normal:
+        break;
+    }
+    return instance()->composer->display_script(level, screen.caption, screen.detail, screen.progress, why, why_len);
+}
+
+void bootstrap_fsm::script_ui_progress(int8_t percent)
+{
+    instance()->composer->set_script_progress(percent);
+}
+
+void bootstrap_fsm::script_ui_clear()
+{
+    instance()->composer->clear_script();
 }
 
 // true: a target was there (the run didn't fail for want of one)

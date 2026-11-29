@@ -285,7 +285,7 @@ namespace qjs_binder
         if (JS_AddIntrinsicBaseObjects(ctx) || JS_AddIntrinsicDate(ctx) || JS_AddIntrinsicRegExp(ctx) ||
             JS_AddIntrinsicJSON(ctx) || JS_AddIntrinsicMapSet(ctx) || JS_AddIntrinsicTypedArrays(ctx) ||
             JS_AddIntrinsicPromise(ctx) || JS_AddIntrinsicAToB(ctx) || JS_AddPerformance(ctx) ||
-            !init_target_module(ctx) || !init_misc_modules(ctx, session)) {
+            !init_target_module(ctx) || !init_misc_modules(ctx, session) || !init_ui_module(ctx)) {
             JS_FreeContext(ctx);
             return nullptr;
         }
@@ -293,7 +293,8 @@ namespace qjs_binder
         JSValue console = JS_NewObject(ctx);
         JS_SetPropertyFunctionList(ctx, console, console_funcs, sizeof(console_funcs) / sizeof(console_funcs[0]));
         JS_SetPropertyStr(ctx, global, "console", console);
-        bool ok = !session || (add_target_globals(ctx, global) && add_misc_globals(ctx, global));
+        bool ok = !session ||
+                  (add_target_globals(ctx, global) && add_misc_globals(ctx, global) && add_ui_global(ctx, global));
         JS_FreeValue(ctx, global);
         if (!ok) {
             JS_FreeContext(ctx);
@@ -449,6 +450,7 @@ namespace qjs_binder
         memset(g.slots, 0, sizeof(g.slots));
         g.mod = nullptr;
         g.results = g.on_progress = JS_UNDEFINED;
+        ui_release();
         log_runtime_end("job script runtime");
         qjs_esp_arena_reset(g.arena);
     }
@@ -720,6 +722,11 @@ namespace qjs_binder
     engine_info js_host::engine() const
     {
         return {g.ready ? JS_GetVersion() : "", CONFIG_SI_JS_ARENA_KB, HAVE_NETWORK};
+    }
+
+    void js_host::set_ui(const ui_hooks *hooks)
+    {
+        g.ui = hooks;
     }
 
     esp_err_t js_host::init()
@@ -994,6 +1001,7 @@ namespace qjs_binder
         return &h;
     }
     engine_info js_host::engine() const { return {"", 0, false}; }
+    void js_host::set_ui(const ui_hooks *) {}
     esp_err_t js_host::init() { return ESP_ERR_NOT_SUPPORTED; }
     esp_err_t js_host::begin_run(const char *, const uint8_t *, const run_info &) { return ESP_ERR_NOT_SUPPORTED; }
     esp_err_t js_host::begin_run(const uint8_t *, size_t, const uint8_t *, const run_info &) { return ESP_ERR_NOT_SUPPORTED; }

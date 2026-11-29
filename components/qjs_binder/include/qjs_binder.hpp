@@ -119,6 +119,33 @@ namespace qjs_binder
         uint32_t throttle_hold_ms;           // a throttled watch's hold, then the core runs; 0: until resumed
     };
 
+    // What a script may put on the probe's screen (si:ui): a caption, a detail
+    // and a progress bar in one of four levels, drawn in the probe's own
+    // layout. Text is printable ASCII, what the screen's fonts have.
+    enum class ui_level : uint8_t {
+        normal,    // black: work in progress
+        attention, // amber: someone should look
+        error,     // red
+        done,      // green
+    };
+
+    static constexpr size_t UI_CAPTION_MAX = 39;
+    static constexpr size_t UI_DETAIL_MAX = 159;
+
+    struct ui_screen {
+        ui_level level;
+        const char *caption; // 1 to UI_CAPTION_MAX bytes
+        const char *detail;  // 0 to UI_DETAIL_MAX bytes, at most one '\n'
+        int8_t progress;     // 0 to 100, or -1 for no bar
+    };
+
+    struct ui_hooks { // JS task; must not block
+        // Shows it, or says in why what doesn't fit (the strings are only valid during the call)
+        bool (*show)(const ui_screen &screen, char *why, size_t why_len);
+        void (*progress)(int8_t percent); // the shown screen's bar; nothing once it's gone
+        void (*clear)();                  // the probe's own screen again
+    };
+
     enum class script_outcome : uint8_t { ok, error, pending, stopped };
 
     struct script_result {
@@ -172,6 +199,10 @@ namespace qjs_binder
         engine_info engine() const;
 
         esp_err_t init();
+
+        // Before init(): where si:ui draws. Without it, si:ui accepts what it's
+        // given and shows nothing (a probe without a screen).
+        void set_ui(const ui_hooks *hooks);
 
         esp_err_t begin_run(const char *path, const uint8_t *pinned_sha256, const run_info &info);
 

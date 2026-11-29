@@ -14,6 +14,11 @@
 #include <tinyusb.h>
 #include <tinyusb_default_config.h>
 
+namespace qjs_binder
+{
+    struct ui_screen;
+    struct ui_hooks;
+}
 
 class bootstrap_fsm
 {
@@ -53,6 +58,12 @@ private:
     static void arm_io_pin(gpio_num_t pin, int level);
 
 private:
+    // si:ui: a script's screen goes to the composer (JS task, never blocks)
+    static bool script_ui_show(const qjs_binder::ui_screen &screen, char *why, size_t why_len);
+    static void script_ui_progress(int8_t percent);
+    static void script_ui_clear();
+    static const qjs_binder::ui_hooks script_ui;
+
     void run_fsm_task();
     bool run_job();
     void show_auto_run_refused();

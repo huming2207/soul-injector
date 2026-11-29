@@ -226,6 +226,7 @@ namespace qjs_binder::priv
         bool running;
         int64_t hook_end_us;         // async ops stop here
 
+        const ui_hooks *ui;          // set_ui(), before init(); nullptr: no screen
         std::atomic<uint8_t> user;   // USER_*: a job run and a session exclude each other
         bool session;                // owner sets it before any session runtime starts
         session_config cfg;
@@ -333,6 +334,9 @@ namespace qjs_binder::priv
     void incident_data(const req &r);
 
     bool init_misc_modules(JSContext *ctx, bool session);
+    bool init_ui_module(JSContext *ctx);
+    bool add_ui_global(JSContext *ctx, JSValueConst global);
+    void ui_release(); // at a runtime's end: the probe's own screen again
     void progress_cb(JSContext *ctx, void *arg);
     JSValue target_error(JSContext *ctx, esp_err_t err, const char *code, const char *what);
     const char *code_of(esp_err_t err);

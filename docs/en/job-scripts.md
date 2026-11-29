@@ -209,6 +209,41 @@ onProgress(({ stage, pct }) => console.log(stage, pct));
   are merged: at most one every 100 ms, plus every stage change and every
   100 %.
 
+## si:ui
+
+A script can put its own screen up, in the probe's layout and nothing else:
+a caption, a detail of up to two lines, a progress bar, and one of four
+levels.
+
+```js
+import * as ui from 'si:ui';
+
+ui.show({ caption: 'Testing the radio', detail: 'Sending 100 packets', progress: 0 });
+ui.progress(40);                              // the bar of the screen shown
+ui.show({ caption: 'Radio test failed', detail: 'No reply.\nCheck the antenna.', level: 'error' });
+ui.clear();                                   // the probe's own screen again
+```
+
+| Level | Colour | Header |
+| ----- | ------ | ------ |
+| `normal` (default) | black | what the probe is doing: PROGRAMMING (a job script), DEBUGGING (an agent session), WATCHING (a trap) |
+| `attention` | amber | ATTENTION |
+| `error` | red | ERROR |
+| `done` | green | DONE |
+
+- The caption must fit on one line at the title size (about 20 characters;
+  less beside the percentage when there's a bar). The detail has at most
+  two lines, split with `\n`, each fitting on one line (about 45
+  characters). Text is printable ASCII, the fonts' characters. Anything
+  else throws a `RangeError` that says what doesn't fit, by how much.
+- `progress` is 0 to 100 and shows a bar with its percentage; without it
+  there is none. `ui.progress()` changes the bar of a screen that has one.
+- The screen stays until the probe has a newer one of its own (the run's
+  next step), `ui.clear()`, or the runtime ends. A debugger's screens and
+  a run's result are the probe's.
+- Calls return at once: nothing waits for the display. A probe without a
+  screen takes them and shows nothing.
+
 ## Network
 
 With `Script.network` set (and a firmware built with `CONFIG_SI_JS_NETWORK`),

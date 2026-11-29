@@ -62,8 +62,11 @@ script API, as TypeScript declarations) and these tools:
 | `read_memory`, `registers`, `halt`, `resume`, `reset` | The usual. |
 | `list_watches`, `stop_script`, `lookup_symbol`, `device_info`, `close_session` | |
 
-Scripts use the job script modules (`si:target`, `si:flash`, `si:crypto`, see
-[Job scripts](job-scripts.md)) plus `target.watch()` and `si:agent`. Sync
+Scripts use the job script modules (`si:target`, `si:flash`, `si:crypto`,
+`si:ui`, see [Job scripts](job-scripts.md)) plus `target.watch()` and
+`si:agent`. With `si:ui` an agent can tell the person at the bench what it's
+doing or what to do (*Press the button*), in the probe's own screen layout;
+it can't draw anything else. Sync
 calls work at any time in a session, not only inside hooks.
 
 ## Watches

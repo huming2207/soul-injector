@@ -524,6 +524,7 @@ namespace qjs_binder
             fn = JS_UNDEFINED; // freed with the arena
         }
         g.mod = nullptr;
+        ui_release();
         log_runtime_end("session runtime");
         qjs_esp_arena_reset(g.arena);
     }

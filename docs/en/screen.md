@@ -22,11 +22,12 @@ job or the log is full. The screen never animates.
 
 | Screen | When |
 | --- | --- |
-| ![Ready](images/ui/01-ready.png) | Waiting for a board. With a trap armed (see [Agent sessions](agent-sessions.md)), the detail says the board is being watched. |
+| ![Ready](images/ui/01-ready.png) | Waiting for a board. With a trap armed (see [Agent sessions](agent-sessions.md)), the detail says the board is being watched. On a board with an SD slot, the second line says where jobs and the log are kept, and why the card isn't used when it isn't (see [SD card](sd-card.md)). |
 | ![Writing](images/ui/07-writing.png) | A run, step by step: *Starting*, *Connecting*, *Erasing*, *Writing*, *Checking*, *Testing*, *Finishing* (the job's last steps, when it has any). Writing shows progress as blocks are written, across all of an ESP32 job's images. |
 | ![Pass](images/ui/11-pass.png) | The run passed. With a trap watching the board, the detail says so (*Watching the board for errors*). |
 | ![Write failed](images/ui/12-fail-write.png) | The run failed. The title names the step; the detail says what to do. A script error shows the script's message. |
 | ![No job](images/ui/15-notice-no-job.png) | The device needs attention: no job, a job out of date, a full log, a storage error, or a cancelled run. |
+| ![Formatting](images/ui/37-card-setup.png) | The SD card is being set up, at boot, after `sidp-agent storage format`. |
 | ![Debugging](images/ui/18-debug-running.png) | A debugger (GDB through `sidp-agent`) is attached: *Board running*, *Board paused* or *Board not answering*. An interactive agent session shows *Debugging*. Shown until it detaches or closes; the previous screen then returns. |
 | ![A script's screen](images/ui/26-script-working.png) | A script's own screen (`si:ui`, see [Job scripts](job-scripts.md#siui)): its caption, detail and bar in one of the four colours, with the header saying what the probe is doing. It stays until the probe has a newer screen of its own, the script clears it, or the script ends. A debugger's screens win over it. |
 

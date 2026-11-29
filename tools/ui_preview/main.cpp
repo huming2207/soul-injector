@@ -74,9 +74,9 @@ int main(int argc, char **argv)
     using ui_screens::link;
     const shot shots[] = {
         {"00-booting", ui_screens::booting(), link::none},
-        {"01-ready", ui_screens::ready(false), link::none},
-        {"02-ready-usb", ui_screens::ready(false), link::usb},
-        {"03-ready-watching", ui_screens::ready(true), link::network},
+        {"01-ready", ui_screens::ready(false, ui_screens::storage::internal_flash), link::none},
+        {"02-ready-usb", ui_screens::ready(false, ui_screens::storage::sd_card), link::usb},
+        {"03-ready-watching", ui_screens::ready(true, ui_screens::storage::sd_card), link::network},
         {"04-starting", ui_screens::starting(), link::none},
         {"05-connecting", ui_screens::connecting(), link::none},
         {"06-erasing-chip", ui_screens::erasing(-1), link::none},
@@ -102,25 +102,40 @@ int main(int argc, char **argv)
         {"24-pass-watching", ui_screens::passed(true), link::network},
         {"25-agent-session", ui_screens::debugging(ui_screens::debug_state::none), link::usb},
         {"26-script-working",
-         ui_screens::script(ui_screens::script_level::normal, ui_screens::activity::programming, "Testing the radio",
-                            "Sending 100 packets to the test station", 40),
+         ui_screens::script(
+             ui_screens::script_level::normal, ui_screens::activity::programming, "Testing the radio", "Sending 100 packets to the test station", 40
+         ),
          link::none},
         {"27-script-session",
-         ui_screens::script(ui_screens::script_level::normal, ui_screens::activity::debugging,
-                            "Measuring sleep current", "Leave the board on the fixture", -1),
+         ui_screens::script(
+             ui_screens::script_level::normal, ui_screens::activity::debugging, "Measuring sleep current", "Leave the board on the fixture", -1
+         ),
          link::usb},
         {"28-script-attention",
-         ui_screens::script(ui_screens::script_level::attention, ui_screens::activity::debugging, "Press the button",
-                            "Hold the board's BOOT button for 2 seconds", -1),
+         ui_screens::script(
+             ui_screens::script_level::attention, ui_screens::activity::debugging, "Press the button", "Hold the board's BOOT button for 2 seconds",
+             -1
+         ),
          link::usb},
         {"29-script-error",
-         ui_screens::script(ui_screens::script_level::error, ui_screens::activity::programming, "Radio test failed",
-                            "No reply from the test station.\nCheck the antenna and try again.", -1),
+         ui_screens::script(
+             ui_screens::script_level::error, ui_screens::activity::programming, "Radio test failed",
+             "No reply from the test station.\nCheck the antenna and try again.", -1
+         ),
          link::none},
         {"30-script-done",
-         ui_screens::script(ui_screens::script_level::done, ui_screens::activity::watching, "Calibrated",
-                            "Crystal trimmed to 32768.4 Hz", -1),
+         ui_screens::script(ui_screens::script_level::done, ui_screens::activity::watching, "Calibrated", "Crystal trimmed to 32768.4 Hz", -1),
          link::network},
+        {"31-ready-no-slot", ui_screens::ready(false, ui_screens::storage::no_card_slot), link::none},
+        {"32-ready-card-not-set-up", ui_screens::ready(false, ui_screens::storage::card_not_set_up), link::usb},
+        {"33-ready-card-other-probe", ui_screens::ready(false, ui_screens::storage::card_other_probe), link::none},
+        {"34-ready-card-failed", ui_screens::ready(false, ui_screens::storage::card_failed), link::none},
+        {"35-ready-collect-log", ui_screens::ready(false, ui_screens::storage::card_waits_for_log), link::usb},
+        {"36-ready-restart-for-card", ui_screens::ready(true, ui_screens::storage::card_needs_restart), link::usb},
+        {"37-card-setup", ui_screens::card_setup(60), link::none},
+        {"38-notice-restarting", ui_screens::notice("Restarting", "To set up the SD card."), link::usb},
+        {"39-notice-job-not-on-card", ui_screens::notice("No job", "The job isn't on the SD card.\nSend the job again."), link::none},
+        {"40-notice-wrong-job", ui_screens::notice("Wrong job", "The SD card holds another job.\nSend the job again."), link::none},
     };
 
     int failures = 0;
@@ -128,7 +143,10 @@ int main(int argc, char **argv)
     // What si:ui refuses, measured as the firmware measures it
     char why[96] = {};
     for (const shot &s : shots) {
-        if (strstr(s.name, "-script-") != nullptr && !ui_view::fits(s.model, why, sizeof(why))) {
+        // A script's text, and every READY line (the storage line was written to fit)
+        const bool must_fit =
+            strstr(s.name, "-script-") != nullptr || strstr(s.name, "-ready") != nullptr || strstr(s.name, "-card-setup") != nullptr;
+        if (must_fit && !ui_view::fits(s.model, why, sizeof(why))) {
             fprintf(stderr, "%s doesn't fit: %s\n", s.name, why);
             failures += 1;
         }

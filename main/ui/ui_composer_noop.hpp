@@ -19,6 +19,7 @@ public:
     esp_err_t display_verify() override { return ESP_OK; }
     esp_err_t display_finishing() override { return ESP_OK; }
     esp_err_t display_notice(const char *, const char *) override { return ESP_OK; }
+    esp_err_t display_card_setup(int8_t) override { return ESP_OK; }
     void set_progress(uint32_t, uint32_t) override {}
     // No screen to measure the text against: a script's screen is taken and not shown
     bool display_script(ui_screens::script_level, const char *, const char *, int8_t, char *, size_t) override

@@ -19,3 +19,4 @@ dependencies:
   #   public: true
   espressif/usb: '*'
   espressif/esp_modem: ^2.1.0
+  espressif/esp_ext_part_tables: 1.0.0

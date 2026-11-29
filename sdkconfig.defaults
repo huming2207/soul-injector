@@ -23,6 +23,11 @@ CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
 CONFIG_ESP_WIFI_RX_BA_WIN=6
 CONFIG_ESP_WIFI_GMAC_SUPPORT=n
 CONFIG_FATFS_USE_DYN_BUFFERS=n
+# Internal data and log, or the SD card's jobs and log, with room for both
+# during a boot that looks at the card
+CONFIG_FATFS_VOLUME_COUNT=4
+# Volume labels on the SD card ("SI JOBS", "SI LOG"), seen on a computer
+CONFIG_FATFS_USE_LABEL=y
 CONFIG_FREERTOS_IN_IRAM=y
 CONFIG_LOG_COLORS=y
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=5744

@@ -199,12 +199,35 @@ esp_err_t job_controller::begin_debug()
         vTaskDelay(1);
         lock();
     }
-    const esp_err_t ret = running ? ERR_RUNNING : probing ? ESP_ERR_INVALID_STATE : ESP_OK;
+    const esp_err_t ret = running || restarting ? ERR_RUNNING : probing ? ESP_ERR_INVALID_STATE : ESP_OK;
     if (ret == ESP_OK) {
         debugging = true;
     }
     unlock();
     return ret;
+}
+
+esp_err_t job_controller::hold_for_restart()
+{
+    lock();
+    const esp_err_t ret = running || debugging ? ERR_RUNNING : ESP_OK;
+    if (ret == ESP_OK) {
+        // What a debug session sets: no run, probe or job push gets past it
+        restarting = true;
+        debugging = true;
+    }
+    unlock();
+    return ret;
+}
+
+void job_controller::release_restart_hold()
+{
+    lock();
+    if (restarting) {
+        restarting = false;
+        debugging = false;
+    }
+    unlock();
 }
 
 void job_controller::end_debug()

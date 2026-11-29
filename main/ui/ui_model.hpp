@@ -28,8 +28,22 @@ struct ui_model
 
 namespace ui_screens
 {
+    // Where jobs and the log are kept, as the READY screen says it
+    enum class storage : uint8_t
+    {
+        no_card_slot,       // the board has none: nothing is said
+        internal_flash,     // no SD card
+        sd_card,
+        card_not_set_up,    // the host can format it
+        card_other_probe,   // set up by another probe
+        card_failed,        // doesn't answer properly, or can't be used
+        card_waits_for_log, // usable once the internal flash log is collected
+        card_needs_restart, // usable, from the next start
+    };
+
     ui_model booting();
-    ui_model ready(bool watching);
+    ui_model ready(bool watching, storage where);
+    ui_model card_setup(int progress);
     ui_model starting();
     ui_model connecting();
     ui_model erasing(int progress);

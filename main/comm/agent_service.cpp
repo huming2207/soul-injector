@@ -9,6 +9,7 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_vfs_fat.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <nvs.h>
@@ -26,6 +27,7 @@
 #include "prog_log.hpp"
 #include "qjs_binder.hpp"
 #include "sidp_swd_backend.hpp"
+#include "storage_media.hpp"
 #include "swd_prog.hpp"
 #include "target_lines.hpp"
 
@@ -84,8 +86,17 @@ namespace
     {
         char tmp[40];
         snprintf(tmp, sizeof(tmp), "%s.new", path);
-        FILE *f = fopen(tmp, "wb");
+        // Created at its full size in one run and written in place: the FAT
+        // doesn't change while the data goes in
+        unlink(tmp);
+        FILE *f = nullptr;
+        if (len == 0) {
+            f = fopen(tmp, "wb");
+        } else if (esp_vfs_fat_create_contiguous_file(storage_media::DATA_PATH, tmp, len, true) == ESP_OK) {
+            f = fopen(tmp, "r+b");
+        }
         bool ok = f != nullptr && fwrite(data, 1, len, f) == len;
+        ok = f != nullptr && fflush(f) == 0 && fsync(fileno(f)) == 0 && ok;
         ok = f != nullptr && fclose(f) == 0 && ok;
         if (ok) {
             unlink(path);

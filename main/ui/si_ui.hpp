@@ -20,6 +20,8 @@ public:
     virtual esp_err_t display_finishing() = 0;
     // The device, not the board, needs attention: no job, log full, ...
     virtual esp_err_t display_notice(const char *title, const char *detail) = 0;
+    // The SD card is being formatted, at boot.
+    virtual esp_err_t display_card_setup(int8_t percent) = 0;
     // Progress of the step on screen; cheap enough to call for every block written.
     virtual void set_progress(uint32_t done, uint32_t total) = 0;
 

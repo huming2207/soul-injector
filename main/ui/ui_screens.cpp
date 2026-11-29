@@ -39,9 +39,41 @@ namespace ui_screens
         return make(ui_model::tone::neutral, "SOUL INJECTOR", "Starting up", "Please wait");
     }
 
-    ui_model ready(bool watching)
+    static const char *storage_text(storage where)
     {
-        return make(ui_model::tone::neutral, "READY", "Ready", watching ? "Watching the board for errors" : "Waiting for a board");
+        switch (where) {
+        case storage::no_card_slot:
+            return "";
+        case storage::internal_flash:
+            return "Using the internal flash";
+        case storage::sd_card:
+            return "Using the SD card";
+        case storage::card_not_set_up:
+            return "SD card not set up: using internal flash";
+        case storage::card_other_probe:
+            return "Another probe's SD card: using internal flash";
+        case storage::card_failed:
+            return "SD card can't be used: using internal flash";
+        case storage::card_waits_for_log:
+            return "Collect the log to use the SD card";
+        case storage::card_needs_restart:
+            return "Restart to use the SD card";
+        }
+        return "";
+    }
+
+    ui_model ready(bool watching, storage where)
+    {
+        const char *doing = watching ? "Watching the board for errors" : "Waiting for a board";
+        const char *note = storage_text(where);
+        char detail[sizeof(ui_model::detail)] = {};
+        snprintf(detail, sizeof(detail), "%s%s%s", doing, note[0] != '\0' ? "\n" : "", note);
+        return make(ui_model::tone::neutral, "READY", "Ready", detail);
+    }
+
+    ui_model card_setup(int progress)
+    {
+        return make(ui_model::tone::neutral, "STORAGE", "Formatting", "Setting up the SD card.\nKeep the card in and the power on.", progress);
     }
 
     ui_model starting()

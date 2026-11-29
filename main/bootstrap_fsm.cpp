@@ -8,7 +8,7 @@
 #include "esp_partition.h"
 #include <esp_heap_caps.h>
 #include "esp_sleep.h"
-#include "esp_vfs_fat.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "agent_service.hpp"
 #include "asset_store.hpp"
@@ -20,6 +20,8 @@
 #include "qjs_binder.hpp"
 #include "sidp_service.hpp"
 #include "sidp_transport_cdc.hpp"
+#include "storage_media.hpp"
+#include "incident_store.hpp"
 #include "swd_prog.hpp"
 #include "target_lines.hpp"
 #include <swd_host.h>
@@ -196,17 +198,10 @@ esp_err_t bootstrap_fsm::setup_storage()
         return ret;
     }
 
-    const esp_vfs_fat_mount_config_t mount_cfg = {
-        .format_if_mount_failed = true,
-        .max_files = 10,
-        .allocation_unit_size = 0,
-        .disk_status_check_enable = false,
-        .use_one_fat = false,
-    };
-
-    ret = esp_vfs_fat_spiflash_mount_rw_wl(DATA_PARTITION_PATH, DATA_PARTITION_LABEL, &mount_cfg, &wl_handle);
+    // Jobs at /data and the log at /log: on the SD card when it can be used
+    ret = storage_media::instance()->init(sn_str, composer);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "setup_storage: failed to mount %s: 0x%x %s", DATA_PARTITION_PATH, ret, esp_err_to_name(ret));
+        ESP_LOGE(TAG, "setup_storage: failed to mount the storage: 0x%x %s", ret, esp_err_to_name(ret));
         return ret;
     }
 
@@ -262,8 +257,13 @@ void bootstrap_fsm::run_fsm_task()
     // the task; with TRIGGER_DETECT_SWD it also wakes to probe for a target.
     auto *jobs = job_controller::instance();
     const bool polling = jobs->get_trigger() == si_manage_Trigger_TRIGGER_DETECT_SWD;
-    EventBits_t bits = xEventGroupWaitBits(evt_group, BIT_DETECTED | BIT_RUN_REQUEST | BIT_TRIGGER_CHANGED, pdTRUE, pdFALSE,
-                                           polling ? pdMS_TO_TICKS(SWD_POLL_MS) : portMAX_DELAY);
+    EventBits_t bits = xEventGroupWaitBits(
+        evt_group, BIT_DETECTED | BIT_RUN_REQUEST | BIT_TRIGGER_CHANGED | BIT_RESTART, pdTRUE, pdFALSE,
+        polling ? pdMS_TO_TICKS(SWD_POLL_MS) : portMAX_DELAY
+    );
+    if (bits & BIT_RESTART) {
+        restart_now();
+    }
     if (bits & BIT_TRIGGER_CHANGED) {
         swd_present = false; // a new setting starts from "no target": one there now runs
         swd_absent_since_us = 0;
@@ -291,6 +291,25 @@ void bootstrap_fsm::run_fsm_task()
     // polling waits for it to go away before the next one
     swd_present = run_job();
     swd_absent_since_us = 0;
+}
+
+void bootstrap_fsm::request_restart()
+{
+    xEventGroupSetBits(evt_group, BIT_RESTART);
+}
+
+void bootstrap_fsm::restart_now()
+{
+    composer->display_notice("Restarting", "To set up the SD card.");
+    vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
+#if CONFIG_SI_JS_ENABLE
+    // A reset during a write has damaged the FAT before: let the incident writer finish
+    if (!incident_store::instance()->close(RESTART_DRAIN_MS)) {
+        ESP_LOGW(TAG, "restart: incident writes still queued");
+    }
+#endif
+    ESP_LOGW(TAG, "restart: requested over SIDP");
+    esp_restart();
 }
 
 bool bootstrap_fsm::swd_target_arrived()

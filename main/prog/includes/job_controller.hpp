@@ -72,6 +72,15 @@ public:
     void end_debug();
 
     /**
+     * Keep runs, debug sessions and job pushes away until the device restarts.
+     * ERR_RUNNING while a run or a debug session is in progress.
+     */
+    esp_err_t hold_for_restart();
+
+    /** Undo hold_for_restart() when the restart is called off. */
+    void release_restart_hold();
+
+    /**
      * A short look at the SWD lines from the programming task
      * (TRIGGER_DETECT_SWD). false: a run or a debugger has the target.
      * begin_debug() waits for a probe to end rather than run under it.
@@ -119,6 +128,7 @@ private:
     EventBits_t run_bit = 0;
     EventBits_t trigger_bit = 0;
     bool debugging = false;
+    bool restarting = false; // hold_for_restart(): debugging stays set
     bool probing = false;
     // Written under the mutex; read without it too (the detect-input timer mustn't wait on a job push).
     std::atomic<si_manage_Trigger> trigger = si_manage_Trigger_TRIGGER_DETECT_FALLING; // until NVS says otherwise

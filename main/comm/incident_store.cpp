@@ -6,16 +6,20 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 #include <dirent.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_vfs_fat.h>
 #include <freertos/task.h>
 #include <nvs.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "storage_media.hpp"
 
 namespace
 {
@@ -65,6 +69,36 @@ namespace
         snprintf(out, cap, "/data/inc/%08lu.sin", (unsigned long)id);
     }
 
+    // append() writes the incident with its new section here, then swaps it in
+    void new_path_of(uint32_t id, char *out, size_t cap)
+    {
+        snprintf(out, cap, "/data/inc/%08lu.new", (unsigned long)id);
+    }
+
+    bool new_id_of(const char *name, uint32_t *id)
+    {
+        unsigned long v = 0;
+        char tail[8] = {};
+        return strlen(name) == 12 && sscanf(name, "%8lu.%3s", &v, tail) == 2 && strcasecmp(tail, "new") == 0 && v != 0 && (*id = v, true);
+    }
+
+    // Created at its full size in one run, so writing it never changes the FAT
+    FILE *create_file(const char *path, size_t size)
+    {
+        unlink(path);
+        if (esp_vfs_fat_create_contiguous_file(storage_media::DATA_PATH, path, size, true) != ESP_OK) {
+            unlink(path);
+            return nullptr;
+        }
+        return fopen(path, "r+b");
+    }
+
+    bool close_file(FILE *f, bool ok)
+    {
+        ok = fflush(f) == 0 && fsync(fileno(f)) == 0 && ok;
+        return fclose(f) == 0 && ok;
+    }
+
     bool id_of(const char *name, uint32_t *id)
     {
         unsigned long v = 0;
@@ -84,6 +118,39 @@ void incident_store::unlock() const
     xSemaphoreGive(mutex);
 }
 
+void incident_store::finish_appends()
+{
+    // A reset in append() leaves an incident's new copy: complete when the old
+    // one is already gone (the swap was cut short), partial when it's still
+    // there. Collected first: the directory isn't changed while it is read.
+    uint32_t ids[4] = {};
+    size_t found = 0;
+    DIR *dir = opendir(DIR_PATH);
+    if (dir == nullptr) {
+        return;
+    }
+    struct dirent *de;
+    while ((de = readdir(dir)) != nullptr && found < std::size(ids)) {
+        if (new_id_of(de->d_name, &ids[found])) {
+            found++;
+        }
+    }
+    closedir(dir);
+
+    for (size_t i = 0; i < found; i++) {
+        char path[32], new_path[32];
+        struct stat st = {};
+        path_of(ids[i], path, sizeof(path));
+        new_path_of(ids[i], new_path, sizeof(new_path));
+        if (stat(path, &st) == 0) {
+            ESP_LOGW(TAG, "init: incident %lu: dropping a section that wasn't finished", (unsigned long)ids[i]);
+            unlink(new_path);
+        } else if (rename(new_path, path) != 0) {
+            unlink(new_path);
+        }
+    }
+}
+
 esp_err_t incident_store::init()
 {
     mutex = xSemaphoreCreateMutex();
@@ -96,6 +163,7 @@ esp_err_t incident_store::init()
         ESP_LOGE(TAG, "init: can't make %s: %d", DIR_PATH, errno);
         return ESP_FAIL;
     }
+    finish_appends();
     DIR *dir = opendir(DIR_PATH);
     if (dir == nullptr) {
         return ESP_FAIL;
@@ -263,7 +331,7 @@ bool incident_store::enqueue(job *j)
 
 uint32_t incident_store::open(const header &h, const part *parts, size_t count)
 {
-    if (!ready) {
+    if (!ready || closed) {
         return 0;
     }
     job *j = make_job(parts, count);
@@ -287,7 +355,7 @@ uint32_t incident_store::open(const header &h, const part *parts, size_t count)
 
 esp_err_t incident_store::add(uint32_t id, uint8_t type, const void *data, size_t len)
 {
-    if (!ready) {
+    if (!ready || closed) {
         return ESP_ERR_INVALID_STATE;
     }
     if (id == 0) { // open() didn't record it
@@ -369,7 +437,7 @@ bool incident_store::write_new(job &j, uint32_t *total)
 
     char path[32];
     path_of(j.id, path, sizeof(path));
-    FILE *f = fopen(path, "wb");
+    FILE *f = create_file(path, size);
     bool ok = f != nullptr && fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
     static const uint8_t zeros[3] = {};
     for (size_t i = 0; ok && i < keep; i++) {
@@ -383,7 +451,7 @@ bool incident_store::write_new(job &j, uint32_t *total)
     uint8_t total_le[4];
     put32(total_le, size);
     ok = ok && fseek(f, TOTAL_OFFSET, SEEK_SET) == 0 && fwrite(total_le, 1, 4, f) == 4;
-    ok = f != nullptr && fclose(f) == 0 && ok;
+    ok = f != nullptr && close_file(f, ok);
     if (!ok) {
         ESP_LOGE(TAG, "write: can't write %s", path);
         unlink(path);
@@ -410,29 +478,57 @@ esp_err_t incident_store::append(uint32_t id, uint8_t type, const void *data, si
         ESP_LOGW(TAG, "append: incident %lu would pass the space limit, section %u dropped", (unsigned long)id, type);
         return ESP_ERR_NO_MEM;
     }
-    char path[32];
+    // A file is never grown: the incident is written again with the new
+    // section, into a file of its new size, which then replaces it
+    char path[32], new_path[32];
     path_of(id, path, sizeof(path));
-    FILE *f = fopen(path, "r+b");
-    if (f == nullptr) {
-        return ESP_FAIL;
+    new_path_of(id, new_path, sizeof(new_path));
+    const uint32_t old_total = entries[i].size;
+    const uint32_t total = old_total + 8 + padded;
+    FILE *src = fopen(path, "rb");
+    FILE *dst = src != nullptr ? create_file(new_path, total) : nullptr;
+    bool ok = dst != nullptr;
+    uint8_t chunk[256];
+    for (uint32_t copied = 0; ok && copied < old_total;) {
+        const size_t n = std::min<size_t>(sizeof(chunk), old_total - copied);
+        ok = fread(chunk, 1, n, src) == n && fwrite(chunk, 1, n, dst) == n;
+        copied += n;
     }
+    if (src != nullptr) {
+        fclose(src);
+    }
+
     uint8_t sec[8] = {type};
     put32(sec + 4, len);
     static const uint8_t zeros[3] = {};
-    const uint32_t total = entries[i].size + 8 + padded;
     uint8_t total_le[4];
     put32(total_le, total);
-    bool ok = fseek(f, entries[i].size, SEEK_SET) == 0 && fwrite(sec, 1, 8, f) == 8 && (len == 0 || fwrite(data, 1, len, f) == len) &&
-              fwrite(zeros, 1, padded - len, f) == padded - len && fseek(f, TOTAL_OFFSET, SEEK_SET) == 0 &&
-              fwrite(total_le, 1, 4, f) == 4;
-    ok = fclose(f) == 0 && ok;
+    ok = ok && fwrite(sec, 1, 8, dst) == 8 && (len == 0 || fwrite(data, 1, len, dst) == len) && fwrite(zeros, 1, padded - len, dst) == padded - len &&
+         fseek(dst, TOTAL_OFFSET, SEEK_SET) == 0 && fwrite(total_le, 1, 4, dst) == 4;
+    ok = dst != nullptr && close_file(dst, ok);
     if (!ok) {
-        ESP_LOGE(TAG, "append: can't write %s", path);
+        ESP_LOGE(TAG, "append: can't write %s", new_path);
+        unlink(new_path); // the incident stays as it was
+        return ESP_FAIL;
+    }
+    // init() finishes the swap if a reset or a failure comes between these two
+    if (unlink(path) != 0 || rename(new_path, path) != 0) {
+        ESP_LOGE(TAG, "append: can't replace %s", path);
         return ESP_FAIL;
     }
     bytes += total - entries[i].size;
     entries[i].size = total;
     return ESP_OK;
+}
+
+bool incident_store::close(uint32_t timeout_ms)
+{
+    closed = true;
+    // pending_bytes drops once a queued write is finished, not when it's taken
+    for (uint32_t waited_ms = 0; pending_bytes > 0 && waited_ms < timeout_ms; waited_ms += 10) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return pending_bytes == 0;
 }
 
 uint32_t incident_store::count() const

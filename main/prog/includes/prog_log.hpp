@@ -4,15 +4,16 @@
 #include <cstdint>
 
 #include <esp_err.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <manage.pb.h>
 #include <pb.h>
-#include <wear_levelling.h>
 
 class on9rstore;
 
 /**
  * Production log: one record per programming run plus on9rstore's boot
- * records, kept on the "log" partition until the host collects them.
+ * records, kept on the log volume (storage_media) until the host collects them.
  *
  * Entries are never overwritten before the host acknowledges them. A run is
  * only admitted when check_space() says its record will fit, so a finished
@@ -34,7 +35,7 @@ public:
     prog_log(prog_log const &) = delete;
     void operator=(prog_log const &) = delete;
 
-    /** Mount the log partition and open the store. */
+    /** Open the store on the log volume storage_media mounted. */
     esp_err_t init();
 
     /**
@@ -63,10 +64,17 @@ private:
     prog_log() = default;
 
     esp_err_t read_entry(uint64_t after_id, si_manage_LogEntry &entry);
+    bool has_unacked_run();
     static void convert_boot_record(si_manage_LogEntry &entry);
 
     on9rstore *store = nullptr;
-    wl_handle_t wl_handle = WL_INVALID_HANDLE;
+    bool on_flash = false;
+    // On the internal flash: a run the host hasn't acknowledged may be in the
+    // log. Changed by the programming task (add_run) and the SIDP task (ack)
+    // under flag_lock.
+    bool flash_unacked = false;
+    SemaphoreHandle_t flag_lock = nullptr;
+    StaticSemaphore_t flag_lock_buf = {};
     bool time_set = false; // SIDP service task only
     int64_t anchor_us = 0;
     uint64_t anchor_utc_ms = 0;
@@ -74,7 +82,5 @@ private:
 
     /** on9rstore entry type of an encoded RunRecord. */
     static const constexpr uint16_t ENTRY_RUN = 1;
-    static const constexpr char BASE_PATH[] = "/log";
-    static const constexpr char PARTITION_LABEL[] = "log";
     static const constexpr char *TAG = "prog_log";
 };

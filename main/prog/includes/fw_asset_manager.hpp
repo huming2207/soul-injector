@@ -54,6 +54,18 @@ public:
         return job != nullptr;
     }
 
+    /** Why there is no job after init(). */
+    enum class load_problem : uint8_t {
+        none,         // nothing was ever sent, or the job is loaded
+        missing,      // a job was sent to this probe, but this storage has none
+        not_assigned, // the stored job isn't the one last sent to this probe
+    };
+
+    load_problem problem_at_boot() const
+    {
+        return problem;
+    }
+
     /** Job name, falling back to the variant name. Only valid with has_job(). */
     const char *job_name() const;
 
@@ -101,6 +113,9 @@ private:
 
     /** Decode @p path and check its images; nothing is allocated on failure. */
     static esp_err_t decode(const char *path, decoded_job &out);
+    /** The SHA-256 of the job last sent to this probe, kept in NVS. */
+    static bool load_assigned(uint8_t *sha256_out);
+    static esp_err_t save_assigned(const uint8_t *sha256);
     void publish(const decoded_job &decoded, const uint8_t *sha256);
     /** `what`: "script", "firmware" or "image", for the log. */
     static esp_err_t verify_image(const char *what, const char *path, const uint8_t *pinned_sha256);
@@ -113,6 +128,9 @@ private:
     uint8_t *algo_bin_storage = nullptr; // PSRAM; replaced on each successful load
     uint8_t active_sha256[SHA256_LEN] = {};
     char script_file[64] = {};          // empty without a script
+    load_problem problem = load_problem::none;
 
+    static const constexpr char NVS_NAMESPACE[] = "si_job";
+    static const constexpr char KEY_ASSIGNED[] = "job_sha256";
     static const constexpr char *TAG = "asset_mgr";
 };

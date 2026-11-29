@@ -5,45 +5,56 @@
 
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <esp_vfs_fat.h>
 #include <on9rstore.hpp>
 #include <pb_encode.h>
+
+#include "storage_media.hpp"
 
 static_assert(si_manage_RunRecord_size <= sizeof(si_manage_LogEntry::record.bytes), "raise LogEntry.record in manage.options");
 
 esp_err_t prog_log::init()
 {
-    const esp_vfs_fat_mount_config_t mount_cfg = {
-        .format_if_mount_failed = true,
-        .max_files = 4,
-        .allocation_unit_size = 0,
-        .disk_status_check_enable = false,
-        .use_one_fat = false,
-    };
-
-    auto ret = esp_vfs_fat_spiflash_mount_rw_wl(BASE_PATH, PARTITION_LABEL, &mount_cfg, &wl_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "init: failed to mount %s: 0x%x %s", BASE_PATH, ret, esp_err_to_name(ret));
-        return ret;
-    }
+    // storage_media has mounted this boot's log volume at LOG_PATH
+    auto *media = storage_media::instance();
+    flag_lock = xSemaphoreCreateMutexStatic(&flag_lock_buf);
+    on_flash = media->active() == storage_media::medium::internal_flash;
 
     // Boot records stay small: a coredump copy would not fit a LogEntry anyway.
     on9rstore_cfg cfg = {};
     cfg.copy_coredump = false;
     cfg.protect_unacked = true;
-    store = new (std::nothrow) on9rstore(BASE_PATH, &cfg);
+    media->log_geometry(&cfg.segment_size, &cfg.segment_count, &cfg.time_anchor_count);
+    store = new (std::nothrow) on9rstore(storage_media::LOG_PATH, &cfg);
     if (store == nullptr) {
         return ESP_ERR_NO_MEM;
     }
 
-    ret = store->init();
+    auto ret = store->init();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "init: store failed: 0x%x %s", ret, esp_err_to_name(ret));
         return ret;
     }
 
+    if (on_flash) {
+        // Tells storage_media whether the SD card may take over at the next boot
+        flash_unacked = has_unacked_run();
+        media->set_flash_log_unacked(flash_unacked);
+    }
     ESP_LOGI(TAG, "init: newest %llu, acked %llu", store->get_newest_entry_id(), store->get_acked_entry_id());
     return ESP_OK;
+}
+
+bool prog_log::has_unacked_run()
+{
+    si_manage_LogEntry entry = si_manage_LogEntry_init_zero;
+    uint64_t after_id = store->get_acked_entry_id();
+    while (read_entry(after_id, entry) == ESP_OK) {
+        if (entry.type == si_manage_LogEntryType_LOG_ENTRY_RUN) {
+            return true;
+        }
+        after_id = entry.id;
+    }
+    return false;
 }
 
 esp_err_t prog_log::check_space()
@@ -59,7 +70,17 @@ void prog_log::add_run(const si_manage_RunRecord &record)
     uint8_t encoded[si_manage_RunRecord_size] = {};
     pb_ostream_t stream = pb_ostream_from_buffer(encoded, sizeof(encoded));
     esp_err_t ret = pb_encode(&stream, si_manage_RunRecord_fields, &record) ? ESP_OK : ESP_FAIL;
+
+    // Marked before the write, and under the lock ack() takes to clear it: a
+    // run the host hasn't collected keeps the probe off the SD card, even when
+    // the probe restarts during this write
+    xSemaphoreTake(flag_lock, portMAX_DELAY);
+    if (ret == ESP_OK && on_flash && !flash_unacked) {
+        flash_unacked = true;
+        storage_media::instance()->set_flash_log_unacked(true);
+    }
     ret = ret ?: store->append_entry(ENTRY_RUN, encoded, stream.bytes_written, nullptr, portMAX_DELAY, true);
+    xSemaphoreGive(flag_lock);
     if (ret != ESP_OK) {
         // The store state is uncertain: stop programming until a restart recovers it
         ESP_LOGE(TAG, "add_run: run %lu not recorded: 0x%x %s", record.result.run_id, ret, esp_err_to_name(ret));
@@ -180,7 +201,15 @@ esp_err_t prog_log::read(uint64_t after_id, pb_ostream_t &out)
 
 esp_err_t prog_log::ack(uint64_t up_to_id)
 {
-    return store->set_acked_entry_id(up_to_id);
+    xSemaphoreTake(flag_lock, portMAX_DELAY);
+    const esp_err_t ret = store->set_acked_entry_id(up_to_id);
+    // Everything collected, boot records included: nothing is left behind if the SD card takes over
+    if (ret == ESP_OK && on_flash && flash_unacked && store->get_acked_entry_id() >= store->get_newest_entry_id()) {
+        flash_unacked = false;
+        storage_media::instance()->set_flash_log_unacked(false);
+    }
+    xSemaphoreGive(flag_lock);
+    return ret;
 }
 
 void prog_log::get_info(si_manage_DeviceInfo &info)

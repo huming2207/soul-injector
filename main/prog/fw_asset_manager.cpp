@@ -6,6 +6,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <nvs.h>
 
 #include "asset_store.hpp"
 #include "config/job_decoder.hpp"
@@ -105,18 +106,64 @@ void fw_asset_manager::publish(const decoded_job &decoded, const uint8_t *sha256
     ESP_LOGI(TAG, "publish: '%s' active, algo_bin=%zu bytes", job_name(), cfg.algo.algo_bin_len);
 }
 
+bool fw_asset_manager::load_assigned(uint8_t *sha256_out)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
+        return false;
+    }
+    size_t len = SHA256_LEN;
+    const bool found = nvs_get_blob(nvs, KEY_ASSIGNED, sha256_out, &len) == ESP_OK && len == SHA256_LEN;
+    nvs_close(nvs);
+    return found;
+}
+
+esp_err_t fw_asset_manager::save_assigned(const uint8_t *sha256)
+{
+    uint8_t stored[SHA256_LEN] = {};
+    if (load_assigned(stored) && memcmp(stored, sha256, SHA256_LEN) == 0) {
+        return ESP_OK;
+    }
+    nvs_handle_t nvs;
+    esp_err_t ret = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = nvs_set_blob(nvs, KEY_ASSIGNED, sha256, SHA256_LEN);
+    ret = ret ?: nvs_commit(nvs);
+    nvs_close(nvs);
+    return ret;
+}
+
 esp_err_t fw_asset_manager::init()
 {
+    uint8_t assigned[SHA256_LEN] = {};
+    const bool has_assigned = load_assigned(assigned);
+
     uint8_t sha256[asset_store::SHA256_LEN] = {};
     auto ret = asset_store::hash_file(JOB_PATH, sha256);
     if (ret == ESP_ERR_NOT_FOUND) {
-        ESP_LOGW(TAG, "init: no job stored, waiting for one over SIDP");
+        problem = has_assigned ? load_problem::missing : load_problem::none;
+        ESP_LOGW(TAG, "init: no job stored%s, waiting for one over SIDP", has_assigned ? " (one was sent to this probe)" : "");
         return ret;
+    }
+
+    // The job file comes with the storage: an SD card may hold another
+    // probe's job, or an old one of this probe's. Only the job last sent to
+    // this probe runs.
+    if (ret == ESP_OK && has_assigned && memcmp(assigned, sha256, SHA256_LEN) != 0) {
+        ESP_LOGE(TAG, "init: the stored job isn't the one last sent to this probe");
+        problem = load_problem::not_assigned;
+        return ESP_ERR_INVALID_STATE;
     }
 
     decoded_job decoded = {};
     ret = ret ?: decode(JOB_PATH, decoded);
     if (ret == ESP_OK) {
+        // A probe updated from a firmware that kept no record: the stored job is its job
+        if (!has_assigned) {
+            save_assigned(sha256);
+        }
         publish(decoded, sha256);
     }
     return ret;
@@ -144,8 +191,11 @@ esp_err_t fw_asset_manager::activate_staged(const uint8_t *sha256)
         return ret;
     }
 
+    // The record first: a reset before the file is in place leaves the old
+    // job refused, never run in place of the new one
+    ret = save_assigned(sha256);
     // Save before publishing: a failure keeps the previous job running until reboot
-    ret = asset_store::install_file(STAGED_JOB_PATH, JOB_PATH);
+    ret = ret ?: asset_store::install_file(STAGED_JOB_PATH, JOB_PATH);
     if (ret != ESP_OK) {
         heap_caps_free(decoded.algo_bin);
         heap_caps_free(decoded.job);
@@ -153,6 +203,7 @@ esp_err_t fw_asset_manager::activate_staged(const uint8_t *sha256)
     }
 
     publish(decoded, sha256);
+    problem = load_problem::none;
     return ESP_OK;
 }
 

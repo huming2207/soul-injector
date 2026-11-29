@@ -12,6 +12,7 @@
 #include "job_controller.hpp"
 #include "swd_cortexm_backend.hpp"
 #include "qjs_binder.hpp"
+#include "storage_media.hpp"
 
 namespace
 {
@@ -593,7 +594,22 @@ void offline_flasher::on_load_asset()
     auto *asset = fw_asset_manager::instance();
     if (!asset->has_job()) {
         ESP_LOGE(TAG, "load_asset: no job");
-        composer->display_notice("No job", "Send a job from the computer.");
+        const bool sd = storage_media::instance()->active() == storage_media::medium::sd_card;
+        switch (asset->problem_at_boot()) {
+        case fw_asset_manager::load_problem::missing:
+            composer->display_notice(
+                "No job", sd ? "The job isn't on the SD card.\nSend the job again." : "The job isn't on the internal flash.\nSend the job again."
+            );
+            break;
+        case fw_asset_manager::load_problem::not_assigned:
+            composer->display_notice(
+                "Wrong job", sd ? "The SD card holds another job.\nSend the job again." : "The internal flash holds another job.\nSend the job again."
+            );
+            break;
+        case fw_asset_manager::load_problem::none:
+            composer->display_notice("No job", "Send a job from the computer.");
+            break;
+        }
         state = flasher::ERROR;
         return;
     }

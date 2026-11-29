@@ -68,6 +68,12 @@ public:
     uint32_t count() const;
     uint32_t newest() const;
 
+    /**
+     * Before a restart: refuse new incidents and wait up to @p timeout_ms for
+     * the queued writes. false when some were still being written.
+     */
+    bool close(uint32_t timeout_ms);
+
     static const constexpr size_t HEADER_SIZE = 96;
 
 private:
@@ -105,6 +111,7 @@ private:
     static void writer_task(void *arg);
     void write(job &j);
     bool write_new(job &j, uint32_t *total);
+    void finish_appends();
     esp_err_t append(uint32_t id, uint8_t type, const void *data, size_t len);
 
     int find(uint32_t id) const;
@@ -119,6 +126,7 @@ private:
     uint32_t next_id = 1;
     size_t bytes = 0;
     bool ready = false;
+    std::atomic<bool> closed = false; // close(): nothing more is queued
 
     SemaphoreHandle_t mutex = nullptr; // entries, n, next_id, bytes and the files
     QueueHandle_t queue = nullptr;     // job *

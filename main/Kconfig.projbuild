@@ -20,6 +20,16 @@ menu "Soul Injector Configuration"
         help
             Enable LCD display
 
+    config SI_SD_CARD
+        bool "SD card slot"
+        default n
+        help
+            The board has a microSD slot on the SDMMC slot 0 IO MUX pins
+            (CLK GPIO24, CMD GPIO25, D0-D3 GPIO20-23, 4-bit, external
+            pull-ups). The card is looked for at boot; a card set up by this
+            probe then keeps the jobs and the log in place of the internal
+            flash. See docs/en/sd-card.md.
+
     choice SI_DISP_PANEL_PORT
         prompt "Display panel port"
         default SI_DISP_SPI

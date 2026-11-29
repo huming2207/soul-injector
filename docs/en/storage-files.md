@@ -60,7 +60,8 @@ job or its files.
 
 ## What is stored on the device
 
-Under `/data`:
+On the SD card when one is set up for the probe, otherwise on the internal
+flash: see [SD card](sd-card.md). Under `/data`:
 
 - `job.pb`: the active job.
 - The images the job programs.
@@ -82,7 +83,8 @@ damaged on the device is caught before the target is erased.
 
 Every run (pass, fail or cancelled) is recorded in the production log, together
 with each boot of the device and its reset reason. The log lives on its own
-2 MB `log` partition and survives reboots and job changes. Collect it with:
+volume, the 2 MB `log` partition of the internal flash or the 256 MB log
+partition of the SD card, and survives reboots and job changes. Collect it with:
 
 ```sh
 sidp-agent log pull --port /dev/ttyACM0 --output production.jsonl

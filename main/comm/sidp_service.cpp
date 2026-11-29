@@ -25,12 +25,14 @@
 
 #include "agent_service.hpp"
 #include "asset_store.hpp"
+#include "bootstrap_fsm.hpp"
 #include "job_controller.hpp"
 #include "net_config.hpp"
 #include "power_profiler.hpp"
 #include "prog_log.hpp"
 #include "qjs_binder.hpp"
 #include "sidp_swd_backend.hpp"
+#include "storage_media.hpp"
 #include "swd_prog.hpp"
 
 // The connection being served. Set by the service task around each connection;
@@ -630,6 +632,10 @@ sidp::status_t sidp_service::dispatch(uint16_t opcode, std::span<const uint8_t> 
         return op_net_status(out);
     case sidp::OP_LOGIN:
         return op_login(payload, out);
+    case sidp::OP_STORAGE_INFO:
+        return op_storage_info(out);
+    case sidp::OP_STORAGE_FORMAT:
+        return op_storage_format(payload);
     default:
         if (agent_service::is_agent_opcode(opcode)) {
             return agent_service::instance()->handle(opcode, payload, out); // no PSRAM buffers: says why
@@ -724,6 +730,42 @@ sidp::status_t sidp_service::op_device_info(pb_ostream_t &out)
     info.js_arena_kb = js.version[0] ? js.arena_kb : 0;
     info.js_network = js.version[0] && js.network;
     return encode(out, si_manage_DeviceInfo_fields, &info);
+}
+
+sidp::status_t sidp_service::op_storage_info(pb_ostream_t &out)
+{
+    si_manage_StorageInfo info = si_manage_StorageInfo_init_zero;
+    storage_media::instance()->get_info(info);
+    return encode(out, si_manage_StorageInfo_fields, &info);
+}
+
+sidp::status_t sidp_service::op_storage_format(std::span<const uint8_t> payload)
+{
+    // Erasing a card takes someone at the probe's USB port
+    if (connected_link() == link::network) {
+        return sidp::STATUS_UNSUPPORTED;
+    }
+    si_manage_StorageFormatRequest request = si_manage_StorageFormatRequest_init_zero;
+    if (!decode(payload, si_manage_StorageFormatRequest_fields, &request)) {
+        return sidp::STATUS_INVALID_ARGUMENT;
+    }
+
+    // The trap is kept on the storage being replaced: disarm it first, as for a job push
+    if (agent_service::instance()->trap_armed()) {
+        return sidp::STATUS_TRAP_ARMED;
+    }
+    // Held until the restart: no run, session or job push in between
+    auto *jobs = job_controller::instance();
+    if (jobs->hold_for_restart() != ESP_OK) {
+        return sidp::STATUS_BUSY;
+    }
+    const esp_err_t ret = storage_media::instance()->request_format(request.token);
+    if (ret != ESP_OK) {
+        jobs->release_restart_hold();
+        return to_status(ret);
+    }
+    bootstrap_fsm::instance()->request_restart();
+    return sidp::STATUS_OK;
 }
 
 sidp::status_t sidp_service::op_set_time(std::span<const uint8_t> payload)

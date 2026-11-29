@@ -35,6 +35,7 @@ public:
     esp_err_t display_verify() override;
     esp_err_t display_finishing() override;
     esp_err_t display_notice(const char *title, const char *detail) override;
+    esp_err_t display_card_setup(int8_t percent) override;
     void set_progress(uint32_t done, uint32_t total) override;
     bool display_script(ui_screens::script_level level, const char *caption, const char *detail, int8_t progress,
                         char *why, size_t why_len) override;

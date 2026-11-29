@@ -108,6 +108,8 @@ private:
     sidp::status_t op_net_config_set(std::span<const uint8_t> payload);
     sidp::status_t op_net_status(pb_ostream_t &out);
     sidp::status_t op_login(std::span<const uint8_t> payload, pb_ostream_t &out);
+    sidp::status_t op_storage_info(pb_ostream_t &out);
+    sidp::status_t op_storage_format(std::span<const uint8_t> payload);
 
     static bool decode(std::span<const uint8_t> payload, const pb_msgdesc_t *fields, void *msg);
     static sidp::status_t encode(pb_ostream_t &out, const pb_msgdesc_t *fields, const void *msg);

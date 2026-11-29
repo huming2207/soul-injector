@@ -3,6 +3,7 @@
 
 #include "agent_service.hpp"
 #include "sidp_service.hpp"
+#include "storage_media.hpp"
 #include "ui_composer_279.hpp"
 
 esp_err_t ui_composer_279::init()
@@ -110,9 +111,13 @@ void ui_composer_279::poll()
 
     // A script watching the target from agent_service is worth saying only
     // while nothing is being done to the board, and after a pass. A failure or
-    // a notice keeps its instructions.
-    if (base_idle != idle::no && agent_service::instance()->trap_has_target()) {
-        shown = base_idle == idle::ready ? ui_screens::ready(true) : ui_screens::passed(true);
+    // a notice keeps its instructions. READY is built again each time: what it
+    // says about the storage changes when the host collects the log.
+    const bool watching = agent_service::instance()->trap_has_target();
+    if (base_idle == idle::ready) {
+        shown = ui_screens::ready(watching, storage_media::instance()->ready_note());
+    } else if (base_idle == idle::passed && watching) {
+        shown = ui_screens::passed(true);
     }
 
     // An agent session or a debugger owns the target exclusively: no run can
@@ -165,7 +170,7 @@ void ui_composer_279::poll()
 
 esp_err_t ui_composer_279::display_init()
 {
-    return post(ui_screens::ready(false), idle::ready);
+    return post(ui_screens::ready(false, storage_media::instance()->ready_note()), idle::ready);
 }
 
 esp_err_t ui_composer_279::display_starting()
@@ -216,6 +221,11 @@ esp_err_t ui_composer_279::display_error(const char *header, const char *err_msg
 esp_err_t ui_composer_279::display_notice(const char *title, const char *detail)
 {
     return post(ui_screens::notice(title, detail));
+}
+
+esp_err_t ui_composer_279::display_card_setup(int8_t percent)
+{
+    return post(ui_screens::card_setup(percent));
 }
 
 esp_err_t ui_composer_279::display_config()

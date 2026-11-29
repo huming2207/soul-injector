@@ -285,7 +285,7 @@ namespace qjs_binder::priv
         }
         r.slot = i;
         r.seq = ++g.seq;
-        g.slots[i] = {true, r.op, r.seq, funcs[0], funcs[1], ESP_OK, 0, {}}; // before the owner can answer
+        g.slots[i] = {true, r.op, r.seq, funcs[0], funcs[1], ESP_OK, 0, {}, false}; // before the owner can answer
         if (xQueueSend(g.req_q, &r, 0) != pdTRUE) {
             g.slots[i].used = false;
             JS_FreeValue(ctx, funcs[0]);

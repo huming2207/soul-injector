@@ -47,11 +47,13 @@ namespace
         return NEUTRAL;
     }
 
-    int32_t text_width(const lv_font_t *font, const char *text)
+    // Width of text's first len bytes (ASCII), kerning included
+    int32_t text_width(const lv_font_t *font, const char *text, size_t len)
     {
         int32_t width = 0;
-        for (const char *c = text; *c != '\0'; c++) {
-            width += lv_font_get_glyph_width(font, static_cast<uint8_t>(c[0]), static_cast<uint8_t>(c[1]));
+        for (size_t i = 0; i < len; i++) {
+            const uint8_t next = i + 1 < len ? static_cast<uint8_t>(text[i + 1]) : 0;
+            width += lv_font_get_glyph_width(font, static_cast<uint8_t>(text[i]), next);
         }
         return width;
     }
@@ -148,7 +150,8 @@ void ui_view::show(const ui_model &model)
     }
 
     // A big title that doesn't fit on one line is drawn at the normal size.
-    const bool big = model.big_title && text_width(&lv_font_montserrat_48, model.title) <= WIDTH - 2 * MARGIN;
+    const bool big =
+        model.big_title && text_width(&lv_font_montserrat_48, model.title, strlen(model.title)) <= WIDTH - 2 * MARGIN;
     if (!has_shown || big != shown_big) {
         lv_obj_set_style_text_font(title_label, big ? &lv_font_montserrat_48 : &lv_font_montserrat_32, 0);
         lv_obj_set_y(title_label, big ? BIG_TITLE_Y : TITLE_Y);
@@ -180,4 +183,35 @@ void ui_view::show(const ui_model &model)
 
     shown = model;
     has_shown = true;
+}
+
+bool ui_view::fits(const ui_model &model, char *why, size_t why_len)
+{
+    // The normal title size: a big title that doesn't fit falls back to it
+    const int32_t title_room = WIDTH - 2 * MARGIN - (model.progress < 0 ? 0 : PERCENT_W);
+    const int32_t title = text_width(&lv_font_montserrat_32, model.title, strlen(model.title));
+    if (title > title_room) {
+        snprintf(why, why_len, "the caption is %ld px wide, the screen has %ld px for it%s", static_cast<long>(title),
+                 static_cast<long>(title_room), model.progress < 0 ? "" : " beside the percentage");
+        return false;
+    }
+
+    const int32_t detail_room = WIDTH - 2 * MARGIN;
+    const char *line = model.detail;
+    for (int n = 1; *line != '\0'; n++) {
+        const char *end = strchr(line, '\n');
+        const size_t len = end != nullptr ? static_cast<size_t>(end - line) : strlen(line);
+        const int32_t width = text_width(&lv_font_montserrat_16, line, len);
+        if (n > 2) {
+            snprintf(why, why_len, "the detail has more than two lines");
+            return false;
+        }
+        if (width > detail_room) {
+            snprintf(why, why_len, "detail line %d is %ld px wide, the screen has %ld px", n, static_cast<long>(width),
+                     static_cast<long>(detail_room));
+            return false;
+        }
+        line = end != nullptr ? end + 1 : line + len;
+    }
+    return true;
 }

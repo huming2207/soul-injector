@@ -60,4 +60,21 @@ namespace ui_screens
         network,
     };
     const char *link_text(link l);
+
+    // A script's screen (si:ui). The text is the script's; its level and what
+    // the probe is doing give the colour and the header, as on the probe's own.
+    enum class script_level : uint8_t
+    {
+        normal,    // black, the header says what the probe is doing
+        attention, // amber
+        error,     // red
+        done,      // green
+    };
+    enum class activity : uint8_t
+    {
+        programming, // a job script, during a run
+        debugging,   // an agent session's script
+        watching,    // a trap's
+    };
+    ui_model script(script_level level, activity doing, const char *caption, const char *detail, int progress);
 }

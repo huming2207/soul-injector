@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -100,9 +101,53 @@ int main(int argc, char **argv)
         {"23-finishing", ui_screens::finishing(), link::none},
         {"24-pass-watching", ui_screens::passed(true), link::network},
         {"25-agent-session", ui_screens::debugging(ui_screens::debug_state::none), link::usb},
+        {"26-script-working",
+         ui_screens::script(ui_screens::script_level::normal, ui_screens::activity::programming, "Testing the radio",
+                            "Sending 100 packets to the test station", 40),
+         link::none},
+        {"27-script-session",
+         ui_screens::script(ui_screens::script_level::normal, ui_screens::activity::debugging,
+                            "Measuring sleep current", "Leave the board on the fixture", -1),
+         link::usb},
+        {"28-script-attention",
+         ui_screens::script(ui_screens::script_level::attention, ui_screens::activity::debugging, "Press the button",
+                            "Hold the board's BOOT button for 2 seconds", -1),
+         link::usb},
+        {"29-script-error",
+         ui_screens::script(ui_screens::script_level::error, ui_screens::activity::programming, "Radio test failed",
+                            "No reply from the test station.\nCheck the antenna and try again.", -1),
+         link::none},
+        {"30-script-done",
+         ui_screens::script(ui_screens::script_level::done, ui_screens::activity::watching, "Calibrated",
+                            "Crystal trimmed to 32768.4 Hz", -1),
+         link::network},
     };
 
     int failures = 0;
+
+    // What si:ui refuses, measured as the firmware measures it
+    char why[96] = {};
+    for (const shot &s : shots) {
+        if (strstr(s.name, "-script-") != nullptr && !ui_view::fits(s.model, why, sizeof(why))) {
+            fprintf(stderr, "%s doesn't fit: %s\n", s.name, why);
+            failures += 1;
+        }
+    }
+    const ui_model too_wide = ui_screens::script(ui_screens::script_level::normal, ui_screens::activity::programming,
+                                                 "WWWWWWWWWWWWWWWWWWWWWWWW", "", -1);
+    const ui_model three_lines = ui_screens::script(ui_screens::script_level::normal,
+                                                    ui_screens::activity::programming, "Fine", "one\ntwo\nthree", -1);
+    const ui_model long_line = ui_screens::script(
+        ui_screens::script_level::normal, ui_screens::activity::programming, "Fine",
+        "This detail line is far too long to fit on the panel in one line of text", -1);
+    for (const ui_model *m : {&too_wide, &three_lines, &long_line}) {
+        if (ui_view::fits(*m, why, sizeof(why))) {
+            fprintf(stderr, "fits() took text that doesn't fit: '%s' / '%s'\n", m->title, m->detail);
+            failures += 1;
+        } else {
+            printf("refused as it should be: %s\n", why);
+        }
+    }
     for (const shot &s : shots) {
         view.show(s.model);
         view.set_link(ui_screens::link_text(s.link));

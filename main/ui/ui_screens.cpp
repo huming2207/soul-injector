@@ -137,6 +137,36 @@ namespace ui_screens
         return make(ui_model::tone::neutral, "DEBUGGING", title, "An engineer is debugging this board.\nDo not unplug it.");
     }
 
+    ui_model script(script_level level, activity doing, const char *caption, const char *detail, int progress)
+    {
+        ui_model::tone colour = ui_model::tone::neutral;
+        const char *header = "PROGRAMMING";
+        switch (level) {
+        case script_level::attention:
+            colour = ui_model::tone::notice;
+            header = "ATTENTION";
+            break;
+        case script_level::error:
+            colour = ui_model::tone::fail;
+            header = "ERROR";
+            break;
+        case script_level::done:
+            colour = ui_model::tone::pass;
+            header = "DONE";
+            break;
+        case script_level::normal:
+            if (doing == activity::debugging) {
+                header = "DEBUGGING";
+            } else if (doing == activity::watching) {
+                header = "WATCHING";
+            }
+            break;
+        }
+        ui_model m = make(colour, header, caption, detail, progress);
+        m.big_title = m.big_title && m.progress < 0; // a big title's detail would sit on the bar
+        return m;
+    }
+
     const char *link_text(link l)
     {
         switch (l) {

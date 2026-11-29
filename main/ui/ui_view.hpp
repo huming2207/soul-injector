@@ -22,6 +22,11 @@ public:
     void show(const ui_model &model);
     void set_link(const char *text);
 
+    // Whether the model's title fits on one line and each detail line on one,
+    // as show() draws them; why says what doesn't. Reads only font data, so
+    // any task may call it without the LVGL lock.
+    static bool fits(const ui_model &model, char *why, size_t why_len);
+
     static constexpr int32_t WIDTH = 428;
     static constexpr int32_t HEIGHT = 142;
 

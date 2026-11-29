@@ -36,6 +36,10 @@ public:
     esp_err_t display_finishing() override;
     esp_err_t display_notice(const char *title, const char *detail) override;
     void set_progress(uint32_t done, uint32_t total) override;
+    bool display_script(ui_screens::script_level level, const char *caption, const char *detail, int8_t progress,
+                        char *why, size_t why_len) override;
+    void set_script_progress(int8_t percent) override;
+    void clear_script() override;
 
     static constexpr uint32_t POLL_MS = 100;
 
@@ -55,6 +59,12 @@ private:
     // Overrides the posted screen's progress: pending_seq << 8 | percent, so
     // progress counts only for the screen it was reported on. 0xff: none.
     std::atomic<uint32_t> step_progress = 0xff;
+    // A script's screen over the posted one. Its header is made in poll(),
+    // from what the probe is doing then. post() ends it: the probe's own
+    // newer screen wins.
+    bool script_active = false;
+    ui_screens::script_level script_level = ui_screens::script_level::normal;
+    ui_model script = {};
 
     // LVGL task only
     ui_view view;
@@ -62,6 +72,9 @@ private:
     uint32_t taken_seq = 0;
     ui_model base = {};
     idle base_idle = idle::no;
+    bool shown_script = false;
+    ui_screens::script_level shown_script_level = ui_screens::script_level::normal;
+    ui_model shown_script_model = {};
 
     static constexpr char TAG[] = "ui_composer";
 };

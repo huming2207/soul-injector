@@ -28,6 +28,7 @@ job or the log is full. The screen never animates.
 | ![Write failed](images/ui/12-fail-write.png) | The run failed. The title names the step; the detail says what to do. A script error shows the script's message. |
 | ![No job](images/ui/15-notice-no-job.png) | The device needs attention: no job, a job out of date, a full log, a storage error, or a cancelled run. |
 | ![Debugging](images/ui/18-debug-running.png) | A debugger (GDB through `sidp-agent`) is attached: *Board running*, *Board paused* or *Board not answering*. An interactive agent session shows *Debugging*. Shown until it detaches or closes; the previous screen then returns. |
+| ![A script's screen](images/ui/26-script-working.png) | A script's own screen (`si:ui`, see [Job scripts](job-scripts.md#siui)): its caption, detail and bar in one of the four colours, with the header saying what the probe is doing. It stays until the probe has a newer screen of its own, the script clears it, or the script ends. A debugger's screens win over it. |
 
 `docs/en/images/ui` has every screen.
 

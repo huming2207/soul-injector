@@ -35,9 +35,43 @@ esp_err_t ui_composer_279::post(const ui_model &model, idle kind)
     taskENTER_CRITICAL(&lock);
     pending = model;
     pending_idle = kind;
+    script_active = false;
     pending_seq.fetch_add(1, std::memory_order_release);
     taskEXIT_CRITICAL(&lock);
     return ESP_OK;
+}
+
+bool ui_composer_279::display_script(ui_screens::script_level level, const char *caption, const char *detail,
+                                     int8_t progress, char *why, size_t why_len)
+{
+    // Measured as drawn; the header doesn't change the title's or detail's room
+    const ui_model model =
+        ui_screens::script(level, ui_screens::activity::programming, caption, detail, progress);
+    if (!ui_view::fits(model, why, why_len)) {
+        return false;
+    }
+    taskENTER_CRITICAL(&lock);
+    script = model;
+    script_level = level;
+    script_active = true;
+    taskEXIT_CRITICAL(&lock);
+    return true;
+}
+
+void ui_composer_279::set_script_progress(int8_t percent)
+{
+    taskENTER_CRITICAL(&lock);
+    if (script_active && script.progress >= 0) { // a bar was there when the text was measured
+        script.progress = percent;
+    }
+    taskEXIT_CRITICAL(&lock);
+}
+
+void ui_composer_279::clear_script()
+{
+    taskENTER_CRITICAL(&lock);
+    script_active = false;
+    taskEXIT_CRITICAL(&lock);
 }
 
 void ui_composer_279::set_progress(uint32_t done, uint32_t total)
@@ -55,13 +89,18 @@ void ui_composer_279::poll_cb(lv_timer_t *timer)
 void ui_composer_279::poll()
 {
     const uint32_t seq = pending_seq.load(std::memory_order_acquire);
+    taskENTER_CRITICAL(&lock);
     if (seq != taken_seq) {
-        taskENTER_CRITICAL(&lock);
         base = pending;
         base_idle = pending_idle;
         taken_seq = pending_seq.load(std::memory_order_relaxed);
-        taskEXIT_CRITICAL(&lock);
     }
+    shown_script = script_active;
+    if (shown_script) {
+        shown_script_level = script_level;
+        shown_script_model = script;
+    }
+    taskEXIT_CRITICAL(&lock);
 
     ui_model shown = base;
     const uint32_t progress = step_progress.load(std::memory_order_relaxed);
@@ -78,8 +117,21 @@ void ui_composer_279::poll()
 
     // An agent session or a debugger owns the target exclusively: no run can
     // be on screen meanwhile.
-    if (agent_service::instance()->session_open()) {
+    const bool session = agent_service::instance()->session_open();
+    if (session) {
         shown = ui_screens::debugging(ui_screens::debug_state::none);
+    }
+
+    // A script's own screen, over all of those; a debugger's below still wins
+    if (shown_script) {
+        ui_screens::activity doing = ui_screens::activity::programming;
+        if (session) {
+            doing = ui_screens::activity::debugging;
+        } else if (agent_service::instance()->trap_has_target()) {
+            doing = ui_screens::activity::watching;
+        }
+        const ui_model &s = shown_script_model;
+        shown = ui_screens::script(shown_script_level, doing, s.title, s.detail, s.progress);
     }
     switch (sidp_service::debug_state()) {
     case sidp::TARGET_HALTED:

@@ -59,6 +59,10 @@ bool prog_log::has_unacked_run()
 
 esp_err_t prog_log::check_space()
 {
+    // Before the run touches the board: its record couldn't be written
+    if (!storage_media::instance()->usable()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (write_failed.load()) {
         return ESP_FAIL;
     }

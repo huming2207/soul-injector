@@ -39,8 +39,10 @@ public:
     esp_err_t init();
 
     /**
-     * ESP_OK when the record of one more run fits. ESP_ERR_NO_MEM while the
-     * host must collect the log first, ESP_FAIL after a failed write.
+     * ESP_OK when the record of one more run fits. ESP_ERR_INVALID_STATE
+     * while the SD card in use is lost (storage_media::usable()),
+     * ESP_ERR_NO_MEM while the host must collect the log first, ESP_FAIL
+     * after a failed write.
      */
     esp_err_t check_space();
 

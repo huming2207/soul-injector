@@ -132,7 +132,7 @@ esp_err_t job_controller::request_run(uint32_t *run_id_out)
     } else if (!fw_asset_manager::instance()->has_job()) {
         ret = ESP_ERR_NOT_FOUND;
     } else {
-        // ERR_LOG_FULL, or ESP_FAIL after a log write error
+        // ERR_LOG_FULL, ERR_STORAGE_LOST, or ESP_FAIL after a log write error
         ret = prog_log::instance()->check_space();
     }
     if (ret == ESP_OK) {

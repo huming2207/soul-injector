@@ -844,12 +844,20 @@ sidp::status_t sidp_service::op_job_get(pb_ostream_t &out)
 sidp::status_t sidp_service::op_job_run_once(pb_ostream_t &out)
 {
     si_manage_JobRunOnceResponse response = si_manage_JobRunOnceResponse_init_zero;
+    // Asked before the trap makes way: a trap paused for a run that is then
+    // refused restarts from its module file, which is on the lost card too
+    if (!storage_media::instance()->usable()) {
+        return sidp::STATUS_STORAGE_LOST;
+    }
     if (!agent_service::instance()->make_way_for_run()) {
         return sidp::STATUS_TRAP_ARMED;
     }
     auto ret = job_controller::instance()->request_run(&response.run_id);
     if (ret == job_controller::ERR_LOG_FULL) {
         return sidp::STATUS_LOG_FULL;
+    }
+    if (ret == job_controller::ERR_STORAGE_LOST) {
+        return sidp::STATUS_STORAGE_LOST;
     }
     if (ret != ESP_OK) {
         return to_status(ret);

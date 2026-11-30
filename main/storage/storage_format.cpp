@@ -60,7 +60,7 @@ void storage_media::run_requested_format(si_ui *ui)
     }
 
     card_id present = {};
-    read_card_id(present);
+    read_card_id(card, present);
     if (!card_identified || len != sizeof(requested) || memcmp(&requested, &present, sizeof(present)) != 0) {
         ESP_LOGW(TAG, "format: the card asked for isn't in: nothing formatted");
         save_format_record(si_manage_FormatResult_FORMAT_CARD_CHANGED, ESP_OK);
@@ -91,9 +91,9 @@ esp_err_t storage_media::format_card(si_ui *ui)
     );
     show(ui, 0);
 
-    whole_card.init(&card, card_lock, 0, static_cast<uint64_t>(card.csd.capacity));
-    jobs_volume.init(&card, card_lock, l.jobs_first, l.jobs_count - JOURNAL_RESERVE / SECTOR_SIZE);
-    log_volume.init(&card, card_lock, l.log_first, l.log_count);
+    whole_card.init(&card, card_lock, &card_away, 0, static_cast<uint64_t>(card.csd.capacity));
+    jobs_volume.init(&card, card_lock, &card_away, l.jobs_first, l.jobs_count - JOURNAL_RESERVE / SECTOR_SIZE);
+    log_volume.init(&card, card_lock, &card_away, l.log_first, l.log_count);
 
     // Allocated for the format only, and shared by its steps
     auto *work = static_cast<uint8_t *>(heap_caps_calloc(1, MKFS_WORK_SIZE, MALLOC_CAP_DEFAULT));

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <esp_event.h>
 #include <nvs_flash.h>
 #include <sys/stat.h>
@@ -256,14 +257,20 @@ void bootstrap_fsm::run_fsm_task()
     // Run requests from SIDP and the trigger's edges on the detect input wake
     // the task; with TRIGGER_DETECT_SWD it also wakes to probe for a target.
     auto *jobs = job_controller::instance();
+    // The SD card in use is checked between runs; nothing else tells when it is pulled out.
     const bool polling = jobs->get_trigger() == si_manage_Trigger_TRIGGER_DETECT_SWD;
+    auto *storage = storage_media::instance();
+    TickType_t wait = polling ? pdMS_TO_TICKS(SWD_POLL_MS) : portMAX_DELAY;
+    if (storage->active() == storage_media::medium::sd_card) {
+        wait = std::min(wait, pdMS_TO_TICKS(storage_media::WATCH_PERIOD_MS));
+    }
     EventBits_t bits = xEventGroupWaitBits(
-        evt_group, BIT_DETECTED | BIT_RUN_REQUEST | BIT_TRIGGER_CHANGED | BIT_RESTART, pdTRUE, pdFALSE,
-        polling ? pdMS_TO_TICKS(SWD_POLL_MS) : portMAX_DELAY
+        evt_group, BIT_DETECTED | BIT_RUN_REQUEST | BIT_TRIGGER_CHANGED | BIT_RESTART, pdTRUE, pdFALSE, wait
     );
     if (bits & BIT_RESTART) {
         restart_now();
     }
+    storage->watch();
     if (bits & BIT_TRIGGER_CHANGED) {
         swd_present = false; // a new setting starts from "no target": one there now runs
         swd_absent_since_us = 0;
@@ -354,7 +361,9 @@ bool bootstrap_fsm::swd_target_arrived()
 void bootstrap_fsm::show_auto_run_refused()
 {
     esp_err_t log_ret = prog_log::instance()->check_space();
-    if (log_ret == ESP_ERR_NO_MEM) {
+    if (log_ret == ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "Target connected, the SD card is lost"); // the screen says it already
+    } else if (log_ret == ESP_ERR_NO_MEM) {
         ESP_LOGW(TAG, "Target connected, log full");
         composer->display_notice("Log is full", "Connect to the computer to collect the log.");
     } else if (log_ret != ESP_OK) {

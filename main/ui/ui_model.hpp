@@ -41,9 +41,19 @@ namespace ui_screens
         card_needs_restart, // usable, from the next start
     };
 
+    // The SD card in use, lost since boot
+    enum class card_loss : uint8_t
+    {
+        none,
+        removed,     // it doesn't answer: put it back
+        other_card,  // another card answers in its place
+        writes_lost, // it is back, but a write failed while it was out: restart
+    };
+
     ui_model booting();
     ui_model ready(bool watching, storage where);
     ui_model card_setup(int progress);
+    ui_model card_lost(card_loss why);
     ui_model starting();
     ui_model connecting();
     ui_model erasing(int progress);

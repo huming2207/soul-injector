@@ -7,7 +7,8 @@ the internal flash. Without one it works as before, on the internal flash.
 ## Which storage the probe uses
 
 The slot has no card-detect line, so the probe looks for a card once, at boot
-(three tries: 40 MHz, then 20 MHz twice). It uses the card when:
+(three tries: 40 MHz, then 20 MHz twice; with no card in they take about
+370 ms). It uses the card when:
 
 - the card answers,
 - it has this probe's layout and marker (it was set up by this probe with
@@ -20,9 +21,9 @@ Otherwise the probe uses the internal flash and leaves the card alone. Either
 way the job volume is at `/data` and the log at `/log`, so nothing else in the
 firmware changes with the storage.
 
-The card isn't looked at again after boot. If it is pulled out while in use,
-writes fail: the log reports **LOG ERROR** and runs stop until the probe is
-restarted. The probe never moves to the internal flash while running.
+The choice is made at boot only: a card put in later is used from the next
+restart, and the probe never moves between the card and the internal flash
+while running.
 
 The READY screen says which storage is in use, on its second line:
 
@@ -35,6 +36,38 @@ The READY screen says which storage is in use, on its second line:
 | SD card can't be used: using internal flash | the card answered badly, or is under 1 GiB |
 | Collect the log to use the SD card | the card is ready, but the flash log holds runs not collected |
 | Restart to use the SD card | the card is ready and the flash log was collected since boot |
+
+## A card pulled out while in use
+
+While the probe uses its card, it checks every second that the card still
+answers (one status command, a few milliseconds), and once more just before
+each run. When the card doesn't answer:
+
+- the screen shows **SD card removed** (amber) in place of *Ready* and
+  *Pass*; a failed run or a notice keeps its own screen;
+- runs are refused before anything is done to the board, so no board is
+  programmed without its log record. `job run` fails with
+  `STATUS_STORAGE_LOST`, and an automatic run doesn't start;
+- `sidp-agent storage show` says the card is removed;
+- nothing is read from or written to the card: `incident list`, `log pull`,
+  `job push` and the like fail. A card put in meanwhile is never written to,
+  whichever card it is;
+- an armed trap keeps running; one that has to start again (the target
+  coming back, for example) waits for the card, which holds its module;
+- the probe tries to start the card again every second.
+
+When the same card (same CID) answers again, the probe goes on with it and
+the screen returns to *Ready*. Two cases need more:
+
+| Screen | What happened | What to do |
+| ------ | ------------- | ---------- |
+| **Wrong SD card** | another card answers in its place; it is not used | put the first card back, or restart to use this one |
+| **Restart needed** | the card is back, but something had to be written while it was out (a trap's incident, for example) and wasn't | restart: the card's volumes may not hold what the probe thinks they do, and a restart checks them |
+
+Anything the probe had to write while the card was out is lost: an incident
+fired meanwhile isn't recorded. Don't change the card in a computer between
+pulling it out and putting it back: the probe can't tell, and keeps using
+what it read before.
 
 ## The job follows the probe, not the card
 
@@ -128,11 +161,17 @@ an esp_jrnl journal, should one be added.
 ## Protocol
 
 `STORAGE_INFO` (0x0160) and `STORAGE_FORMAT` (0x0161) in
-`components/sidp_client/proto/manage.proto`.
+`components/sidp_client/proto/manage.proto`. `StorageInfo.card_loss` says
+whether the card in use was lost since boot; a run asked for meanwhile gets
+`STATUS_STORAGE_LOST` (32).
 
 ## Not tested yet
 
-- A board with no card, a card swapped while the probe is off, and a card
-  pulled out while in use (needs hands).
+- A card swapped while the probe is off.
+- Another card put in place of the one in use, and a write lost while the
+  card was out (*Wrong SD card*, *Restart needed*). Pulling the card out and
+  putting it back while in use was tested on 2026-11-30: the screen, a
+  refused run, a failed `incident list`, no flood in the log, and the same
+  card taken back within 1 to 6 s, three times in a row, with a trap running.
 - Reading the formatted card on a computer.
 - Power cuts during a format and during writes on the card.

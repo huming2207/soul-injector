@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 #include <agent.pb.h>
 #include <esp_heap_caps.h>
@@ -70,6 +71,7 @@ namespace
     constexpr uint32_t HOLDOFF_MS = 3000;
     constexpr uint32_t BUSY_RETRY_MS = 1000;
     constexpr uint32_t NO_JOB_RETRY_MS = 10000;
+    constexpr uint32_t LOST_CARD_RETRY_MS = 5000;
     constexpr uint32_t BACKOFF_MIN_MS = 1000;
     constexpr uint32_t BACKOFF_MAX_MS = 60000;
     constexpr uint32_t LOST_RESTART_MS = 5000;
@@ -854,8 +856,19 @@ void agent_service::trap_start()
         trap_fail("the probe crashed while this trap ran; restart the probe to try it again");
         return;
     }
+    // The module file is on the card in use: a lost card leaves the trap
+    // waiting for it, not failed
+    auto *storage = storage_media::instance();
+    if (storage->loss() != ui_screens::card_loss::none) {
+        trap_retry("waiting for the SD card (sidp-agent storage show)", LOST_CARD_RETRY_MS);
+        return;
+    }
     size_t len = 0;
     uint8_t *module = load_module(&len);
+    if (module == nullptr && !storage->usable()) {
+        trap_retry("waiting for the SD card (sidp-agent storage show)", LOST_CARD_RETRY_MS);
+        return;
+    }
     if (module == nullptr) {
         trap_fail("the trap's module file is missing or damaged");
         return;
@@ -1239,7 +1252,11 @@ sidp::status_t agent_service::op_incident_list(std::span<const uint8_t> payload,
     const uint32_t after = req.after_id;
     auto &res = *static_cast<si_agent_IncidentListResponse *>(scratch);
     res = si_agent_IncidentListResponse_init_zero;
-    res.incidents_count = incident_store::instance()->list(after, res.incidents, sizeof(res.incidents) / sizeof(res.incidents[0]), &res.more);
+    size_t count = 0;
+    if (incident_store::instance()->list(after, res.incidents, std::size(res.incidents), &count, &res.more) != ESP_OK) {
+        return sidp::STATUS_ERROR;
+    }
+    res.incidents_count = static_cast<pb_size_t>(count);
     return encode(out, si_agent_IncidentListResponse_fields, &res);
 }
 

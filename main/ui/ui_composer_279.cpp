@@ -119,6 +119,12 @@ void ui_composer_279::poll()
     } else if (base_idle == idle::passed && watching) {
         shown = ui_screens::passed(true);
     }
+    // A lost SD card stops runs, so it is said in place of READY and a pass; a
+    // failure or a notice keeps its instructions
+    const ui_screens::card_loss loss = storage_media::instance()->loss();
+    if (loss != ui_screens::card_loss::none && base_idle != idle::no) {
+        shown = ui_screens::card_lost(loss);
+    }
 
     // An agent session or a debugger owns the target exclusively: no run can
     // be on screen meanwhile.

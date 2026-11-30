@@ -43,6 +43,9 @@ public:
     /** Returned by request_run() while the production log needs collecting (as prog_log::check_space()). */
     static const constexpr esp_err_t ERR_LOG_FULL = ESP_ERR_NO_MEM;
 
+    /** Returned by request_run() while the SD card in use is lost (as prog_log::check_space()). */
+    static const constexpr esp_err_t ERR_STORAGE_LOST = ESP_ERR_INVALID_STATE;
+
     /** @p run_request_bit in @p evt_group wakes the programming task for a run,
      *  @p trigger_changed_bit when a job push changed the trigger. */
     esp_err_t init(EventGroupHandle_t evt_group, EventBits_t run_request_bit, EventBits_t trigger_changed_bit);
@@ -60,8 +63,8 @@ public:
 
     /**
      * Queue one run of the active job. ERR_RUNNING while a run or debug session
-     * is in progress, ERR_LOG_FULL while the log is full, ESP_FAIL after a log
-     * write error.
+     * is in progress, ERR_LOG_FULL while the log is full, ERR_STORAGE_LOST
+     * while the SD card is lost, ESP_FAIL after a log write error.
      */
     esp_err_t request_run(uint32_t *run_id_out);
 

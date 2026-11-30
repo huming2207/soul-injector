@@ -28,6 +28,7 @@ job or the log is full. The screen never animates.
 | ![Write failed](images/ui/12-fail-write.png) | The run failed. The title names the step; the detail says what to do. A script error shows the script's message. |
 | ![No job](images/ui/15-notice-no-job.png) | The device needs attention: no job, a job out of date, a full log, a storage error, or a cancelled run. |
 | ![Formatting](images/ui/37-card-setup.png) | The SD card is being set up, at boot, after `sidp-agent storage format`. |
+| ![SD card removed](images/ui/41-card-lost-removed.png) | The SD card in use stopped answering; runs are refused. Shown in place of *Ready* and *Pass* until the same card is back: *Wrong SD card* when another one answers, *Restart needed* when the card is back but a write failed while it was out (see [SD card](sd-card.md#a-card-pulled-out-while-in-use)). |
 | ![Debugging](images/ui/18-debug-running.png) | A debugger (GDB through `sidp-agent`) is attached: *Board running*, *Board paused* or *Board not answering*. An interactive agent session shows *Debugging*. Shown until it detaches or closes; the previous screen then returns. |
 | ![A script's screen](images/ui/26-script-working.png) | A script's own screen (`si:ui`, see [Job scripts](job-scripts.md#siui)): its caption, detail and bar in one of the four colours, with the header saying what the probe is doing. It stays until the probe has a newer screen of its own, the script clears it, or the script ends. A debugger's screens win over it. |
 

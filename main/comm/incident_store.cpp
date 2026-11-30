@@ -553,13 +553,15 @@ uint32_t incident_store::newest() const
     return id;
 }
 
-size_t incident_store::list(uint32_t after_id, si_agent_IncidentInfo *out, size_t max, bool *more)
+esp_err_t incident_store::list(uint32_t after_id, si_agent_IncidentInfo *out, size_t max, size_t *count_out, bool *more)
 {
     size_t got = 0;
+    *count_out = 0;
     *more = false;
     if (!ready) {
-        return 0;
+        return ESP_OK;
     }
+    esp_err_t ret = ESP_OK;
     lock();
     for (size_t i = 0; i < n; i++) {
         if (entries[i].id <= after_id) {
@@ -578,7 +580,9 @@ size_t incident_store::list(uint32_t after_id, si_agent_IncidentInfo *out, size_
             fclose(f);
         }
         if (!ok) {
-            continue;
+            ESP_LOGE(TAG, "list: can't read incident %lu", (unsigned long)entries[i].id);
+            ret = ESP_FAIL;
+            break;
         }
         auto &e = out[got++];
         e = si_agent_IncidentInfo_init_zero;
@@ -593,7 +597,8 @@ size_t incident_store::list(uint32_t after_id, si_agent_IncidentInfo *out, size_
         copy_field(e.trap, sizeof(e.trap), hdr + 64, 24);
     }
     unlock();
-    return got;
+    *count_out = got;
+    return ret;
 }
 
 esp_err_t incident_store::read(uint32_t id, uint32_t offset, uint8_t *buf, size_t cap, size_t *len, uint32_t *total)

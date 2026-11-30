@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include <esp_blockdev.h>
@@ -16,13 +17,17 @@
  * sectors. Every region of a card shares the card's mutex, so the two FAT
  * volumes never interleave their commands on the bus.
  *
+ * While the card is away (lost, see storage_media) reads and writes are
+ * refused without a command: another card may be selected in its place, and
+ * data commands don't name the card.
+ *
  * The object is static storage; release() does nothing.
  */
 class sd_region
 {
 public:
-    /** @p lock is the card's mutex, shared by all its regions. */
-    void init(sdmmc_card_t *card, SemaphoreHandle_t lock, uint64_t first_sector, uint64_t sector_count);
+    /** @p lock is the card's mutex, shared by all its regions; @p away is read under it. */
+    void init(sdmmc_card_t *card, SemaphoreHandle_t lock, const bool *away, uint64_t first_sector, uint64_t sector_count);
 
     esp_blockdev_handle_t handle()
     {
@@ -37,6 +42,12 @@ public:
     uint64_t sector_count() const
     {
         return count;
+    }
+
+    /** Whether a write to the region has failed, or was refused, since init(). */
+    bool write_failed() const
+    {
+        return failed_write.load();
     }
 
 private:
@@ -55,6 +66,8 @@ private:
     esp_blockdev_t dev = {};
     sdmmc_card_t *card = nullptr;
     SemaphoreHandle_t lock = nullptr;
+    const bool *away = nullptr;
     uint64_t first = 0;
     uint64_t count = 0;
+    std::atomic<bool> failed_write = false;
 };

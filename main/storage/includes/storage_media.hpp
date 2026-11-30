@@ -36,8 +36,19 @@ class si_ui;
  * A card is only formatted when the host asks (request_format()), and then at
  * the next boot, before anything has the card open.
  *
- * Thread safety: init() runs once at boot. The getters only read what init()
- * set. request_format() and set_flash_log_unacked() touch NVS only.
+ * While the card is in use, watch() checks every second that it still
+ * answers. When it doesn't, the card is lost: runs are refused (usable()),
+ * reads and writes on its volumes fail without reaching the bus, the screen
+ * says so, and watch() tries to start the card again every second. The same
+ * card coming back (same CID) is used again, unless a write to it failed or
+ * was refused meanwhile: the volumes may then not hold what FatFS and the log
+ * store think, and only a restart, which checks them, makes it usable again.
+ * The probe never moves to the internal flash while running.
+ *
+ * Thread safety: init() runs once at boot. watch() runs in one task (the
+ * bootstrap task). usable() and loss() may be called from any task; card
+ * commands take the card's mutex. request_format() and
+ * set_flash_log_unacked() touch NVS only.
  */
 class storage_media
 {
@@ -77,6 +88,26 @@ public:
 
     /** What the READY screen says about the storage. */
     ui_screens::storage ready_note() const;
+
+    /** Whether the card in use was lost since boot. */
+    ui_screens::card_loss loss() const
+    {
+        return lost.load();
+    }
+
+    /**
+     * Whether a run may start: on the card, it answers now. A card that
+     * doesn't answer is lost from then on (see watch()).
+     */
+    bool usable();
+
+    /**
+     * Check the card in use, or try to start a lost one again. Does nothing
+     * on the internal flash, and when called again within WATCH_PERIOD_MS.
+     */
+    void watch();
+
+    static const constexpr uint32_t WATCH_PERIOD_MS = 1000;
 
     /** on9rstore geometry for a log store created on the active medium; 0 keeps the Kconfig value. */
     void log_geometry(uint64_t *segment_size, uint32_t *segment_count, uint32_t *anchor_count) const;
@@ -119,16 +150,19 @@ private:
         int32_t error;
     };
 
+    /** Start the SD host and its slot: 1-bit bus and probing clock until a card is set up. */
+    esp_err_t start_host();
     esp_err_t start_card();
     void stop_card();
     bool compute_layout(layout &out) const;
-    void read_card_id(card_id &out) const;
+    static void read_card_id(const sdmmc_card_t &from, card_id &out);
     esp_err_t check_card();
     esp_err_t check_partition_table(const layout &expect);
     esp_err_t mount_card();
     void unmount_card();
     esp_err_t check_marker();
     esp_err_t mount_flash();
+    void start_lost_card();
 
     void run_requested_format(si_ui *ui);
     esp_err_t format_card(si_ui *ui);
@@ -152,6 +186,11 @@ private:
     const char *serial = "";
 
     sdmmc_card_t card = {};
+    sdmmc_card_t found_card = {}; // a card answering after the one in use was lost
+    bool host_needs_restart = false; // under card_lock: the host isn't as start_host() left it
+    bool card_away = false;          // under card_lock: the card in use is lost; sd_region refuses I/O
+    std::atomic<ui_screens::card_loss> lost = ui_screens::card_loss::none;
+    int64_t last_watch_us = 0;
     SemaphoreHandle_t card_lock = nullptr;
     StaticSemaphore_t card_lock_buf = {};
     sd_region whole_card = {};

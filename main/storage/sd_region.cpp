@@ -11,12 +11,14 @@ const esp_blockdev_ops_t sd_region::ops = {
     .release = sd_region::release,
 };
 
-void sd_region::init(sdmmc_card_t *_card, SemaphoreHandle_t _lock, uint64_t first_sector, uint64_t sector_count)
+void sd_region::init(sdmmc_card_t *_card, SemaphoreHandle_t _lock, const bool *_away, uint64_t first_sector, uint64_t sector_count)
 {
     card = _card;
     lock = _lock;
+    away = _away;
     first = first_sector;
     count = sector_count;
+    failed_write.store(false);
 
     const size_t sector_size = card->csd.sector_size;
     memset(&dev, 0, sizeof(dev));
@@ -64,7 +66,7 @@ esp_err_t sd_region::read(esp_blockdev_handle_t handle, uint8_t *dst, size_t dst
         return ESP_ERR_INVALID_ARG;
     }
     xSemaphoreTake(self->lock, portMAX_DELAY);
-    const esp_err_t ret = sdmmc_read_sectors(self->card, dst, start, n);
+    const esp_err_t ret = *self->away ? ESP_ERR_INVALID_STATE : sdmmc_read_sectors(self->card, dst, start, n);
     xSemaphoreGive(self->lock);
     return ret;
 }
@@ -77,8 +79,11 @@ esp_err_t sd_region::write(esp_blockdev_handle_t handle, const uint8_t *src, uin
         return ESP_ERR_INVALID_ARG;
     }
     xSemaphoreTake(self->lock, portMAX_DELAY);
-    const esp_err_t ret = sdmmc_write_sectors(self->card, src, start, n);
+    const esp_err_t ret = *self->away ? ESP_ERR_INVALID_STATE : sdmmc_write_sectors(self->card, src, start, n);
     xSemaphoreGive(self->lock);
+    if (ret != ESP_OK) {
+        self->failed_write.store(true);
+    }
     return ret;
 }
 

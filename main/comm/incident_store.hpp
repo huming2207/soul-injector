@@ -61,7 +61,12 @@ public:
     uint32_t open(const header &h, const part *parts, size_t count);
     /** Queues one more section of incident `id`, written after everything queued before it. */
     esp_err_t add(uint32_t id, uint8_t type, const void *data, size_t len);
-    size_t list(uint32_t after_id, si_agent_IncidentInfo *out, size_t max, bool *more);
+    /**
+     * The incidents after `after_id`, up to `max`, into `out`; `more` says whether
+     * more follow. ESP_FAIL when an incident's header can't be read: the storage
+     * failed (init() already dropped damaged files).
+     */
+    esp_err_t list(uint32_t after_id, si_agent_IncidentInfo *out, size_t max, size_t *count_out, bool *more);
     esp_err_t read(uint32_t id, uint32_t offset, uint8_t *buf, size_t cap, size_t *len, uint32_t *total);
     esp_err_t remove(uint32_t id); // 0: all
 

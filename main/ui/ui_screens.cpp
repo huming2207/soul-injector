@@ -76,6 +76,20 @@ namespace ui_screens
         return make(ui_model::tone::neutral, "STORAGE", "Formatting", "Setting up the SD card.\nKeep the card in and the power on.", progress);
     }
 
+    ui_model card_lost(card_loss why)
+    {
+        switch (why) {
+        case card_loss::other_card:
+            return make(ui_model::tone::notice, "STORAGE", "Wrong SD card", "Put back the card that was in at the start,\nor restart the Soul Injector.");
+        case card_loss::writes_lost:
+            return make(ui_model::tone::notice, "STORAGE", "Restart needed", "The SD card is back, but data was lost\nwhile it was out. Restart to go on.");
+        case card_loss::removed:
+        case card_loss::none:
+            break;
+        }
+        return make(ui_model::tone::notice, "STORAGE", "SD card removed", "Put the SD card back in.\nNo board can be programmed until then.");
+    }
+
     ui_model starting()
     {
         return make(ui_model::tone::neutral, "PROGRAMMING", "Starting", "Getting the job ready");

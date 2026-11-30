@@ -136,6 +136,9 @@ int main(int argc, char **argv)
         {"38-notice-restarting", ui_screens::notice("Restarting", "To set up the SD card."), link::usb},
         {"39-notice-job-not-on-card", ui_screens::notice("No job", "The job isn't on the SD card.\nSend the job again."), link::none},
         {"40-notice-wrong-job", ui_screens::notice("Wrong job", "The SD card holds another job.\nSend the job again."), link::none},
+        {"41-card-lost-removed", ui_screens::card_lost(ui_screens::card_loss::removed), link::none},
+        {"42-card-lost-other-card", ui_screens::card_lost(ui_screens::card_loss::other_card), link::usb},
+        {"43-card-lost-writes-lost", ui_screens::card_lost(ui_screens::card_loss::writes_lost), link::none},
     };
 
     int failures = 0;
@@ -145,7 +148,8 @@ int main(int argc, char **argv)
     for (const shot &s : shots) {
         // A script's text, and every READY line (the storage line was written to fit)
         const bool must_fit =
-            strstr(s.name, "-script-") != nullptr || strstr(s.name, "-ready") != nullptr || strstr(s.name, "-card-setup") != nullptr;
+            strstr(s.name, "-script-") != nullptr || strstr(s.name, "-ready") != nullptr || strstr(s.name, "-card-setup") != nullptr ||
+            strstr(s.name, "-card-lost-") != nullptr;
         if (must_fit && !ui_view::fits(s.model, why, sizeof(why))) {
             fprintf(stderr, "%s doesn't fit: %s\n", s.name, why);
             failures += 1;

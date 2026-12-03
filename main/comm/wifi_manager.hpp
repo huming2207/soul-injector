@@ -10,6 +10,8 @@ class wifi_manager
 public:
     /** Start station mode and keep joining @p ssid. An empty @p password joins an open network. */
     esp_err_t init(const char *ssid, const char *password);
+    /** Undo init(), or what a failed init() did: WiFi stopped and off. */
+    void deinit();
     void set_lost_ip_cb(const std::function<void()> &cb);
     void set_got_ip_cb(const std::function<void(esp_netif_ip_info_t *)> &cb);
 

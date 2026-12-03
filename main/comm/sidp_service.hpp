@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -9,6 +11,7 @@
 
 #include <esp_err.h>
 #include <esp_pm.h>
+#include <esp_transport.h>
 #include <manage.pb.h>
 #include <pb.h>
 #include <sidp_defs.hpp>
@@ -55,11 +58,24 @@ public:
      */
     esp_err_t init(const char *serial);
 
+    enum class link : uint8_t { none, usb, network };
+    // The link serving a connection now. Any task; never blocks.
+    static link connected_link();
+    // The debug session's target state: TARGET_DETACHED unless a debugger has
+    // attached. Any task; never blocks.
+    static sidp::target_state_t debug_state();
+
+    // The connected peer may hear unsolicited messages (agent notices, power
+    // samples): USB, or a network peer that logged in. Any task.
+    bool peer_logged_in() const { return logged_in.load(); }
+
 private:
     sidp_service() = default;
 
     static void task_handler(void *ctx);
     esp_err_t start_network();
+    esp_err_t start_websocket(esp_transport_handle_t tcp, esp_transport_handle_t ws_layer);
+    void abandon_network();
     bool serve_network();
     void keep_network_connected();
     bool other_link_wins(sidp::transport_intf &serving);
@@ -72,6 +88,7 @@ private:
     void handle_frame(sidp::transport_intf &transport, sidp::sidp_session &session, std::span<const uint8_t> frame);
     sidp::status_t dispatch(uint16_t opcode, std::span<const uint8_t> payload, pb_ostream_t &out);
     void send_response(sidp::transport_intf &transport, const sidp::msg_header_t &request, sidp::status_t status, size_t payload_len);
+    void send_frame(sidp::transport_intf &transport, const sidp::msg_header_t &request, sidp::status_t status, size_t payload_len, uint8_t *buf);
 
     sidp::status_t op_device_info(pb_ostream_t &out);
     sidp::status_t op_set_time(std::span<const uint8_t> payload);
@@ -91,10 +108,13 @@ private:
     sidp::status_t op_net_config_set(std::span<const uint8_t> payload);
     sidp::status_t op_net_status(pb_ostream_t &out);
     sidp::status_t op_login(std::span<const uint8_t> payload, pb_ostream_t &out);
+    sidp::status_t op_storage_info(pb_ostream_t &out);
+    sidp::status_t op_storage_format(std::span<const uint8_t> payload);
 
     static bool decode(std::span<const uint8_t> payload, const pb_msgdesc_t *fields, void *msg);
     static sidp::status_t encode(pb_ostream_t &out, const pb_msgdesc_t *fields, const void *msg);
     static sidp::status_t to_status(esp_err_t ret);
+    static sidp::status_t job_change_status(esp_err_t ret);
 
     const char *serial = "";
     uint8_t *tx_buf = nullptr; // Internal RAM; one response at a time
@@ -109,7 +129,7 @@ private:
     char ws_headers[32] = {};   // "X-SIDP-Device: <device_id>\r\n"
     bool usb_accepted = false;  // USB connected during a network connection; served next
     protocomm_security_handle_t login = nullptr; // Security 2 state of a network connection
-    bool logged_in = false;     // Command 1 of the handshake accepted: the proof was right
+    std::atomic<bool> logged_in = false; // Command 1 of the handshake accepted: the proof was right
     int64_t next_connect_us = 0;
     uint32_t retry_ms = 0;
 
@@ -131,6 +151,7 @@ private:
     static const constexpr int KEEP_ALIVE_COUNT = 3;
     static const constexpr uint32_t LOGIN_SESSION_ID = 1;
     // Each wrong password costs this long, which makes guessing slow.
-    static const constexpr uint32_t LOGIN_FAIL_DELAY_MS = 1000;
+    static const constexpr uint32_t LOGIN_FAIL_DELAY_MS = 1000; // logins refused this long after a failed one
+    int64_t login_retry_us = 0;
     static const constexpr char *TAG = "sidp_svc";
 };

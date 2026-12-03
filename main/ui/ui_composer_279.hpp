@@ -1,19 +1,25 @@
 #pragma once
 
-#include <freertos/FreeRTOS.h>
-#include <freertos/event_groups.h>
-#include <esp_err.h>
-#include <esp_log.h>
-#include <ui/ui_if.hpp>
-#include "ui_screen_progress_279.hpp"
-#include "ui_screen_message_279.hpp"
-#include "ui_screen_current_279.hpp"
+#include <atomic>
 
-class ui_composer_279 : public ui_composer
+#include <freertos/FreeRTOS.h>
+#include <esp_err.h>
+#include <lvgl.h>
+
+#include "si_ui.hpp"
+#include "ui_model.hpp"
+#include "ui_view.hpp"
+
+// The UI on the NT279VJ 2.79" panel (428 x 142).
+//
+// display_*() only stores the screen to show and returns: they never wait for
+// the LVGL lock, so a run or a debug session is never held up by drawing. A
+// timer in the LVGL task picks the screen up within POLL_MS and draws what
+// changed. The same timer shows a debugger's session over the run's screen
+// and the connected link in the header.
+class ui_composer_279 : public si_ui
 {
 public:
-    ui_composer_279() = default;
-
     esp_err_t init() override;
     esp_err_t display_init() override;
     esp_err_t display_erase(uint8_t percentage) override;
@@ -24,18 +30,52 @@ public:
     esp_err_t display_config() override;
     esp_err_t display_current(double min_ua, double max_ua, double avg_ua, const char *state, lv_color_t state_color) override;
 
-    esp_err_t wait_for_ui_mod(uint32_t wait_ticks = pdMS_TO_TICKS(1000)) const;
+    esp_err_t display_starting() override;
+    esp_err_t display_connecting() override;
+    esp_err_t display_verify() override;
+    esp_err_t display_finishing() override;
+    esp_err_t display_notice(const char *title, const char *detail) override;
+    esp_err_t display_card_setup(int8_t percent) override;
+    void set_progress(uint32_t done, uint32_t total) override;
+    bool display_script(ui_screens::script_level level, const char *caption, const char *detail, int8_t progress,
+                        char *why, size_t why_len) override;
+    void set_script_progress(int8_t percent) override;
+    void clear_script() override;
 
-    void reload_base_obj();
+    static constexpr uint32_t POLL_MS = 100;
 
-public:
-    ui_screen_current_279 current_screen = {}; // No time to make it polymorphic, just keep it simple for now...
-    ui_screen_message_279 msg_screen = {};
-    ui_screen_progress_279 progress_screen = {};
+private:
+    // Screens a watching trap may add to: nothing is being done to the board
+    enum class idle : uint8_t { no, ready, passed };
 
-    lv_obj_t *base_obj = nullptr;
-    ui_screen::state screen_state = ui_screen::CLEAR;
+    esp_err_t post(const ui_model &model, idle kind = idle::no);
+    static void poll_cb(lv_timer_t *timer);
+    void poll();
 
-public:
-    static const constexpr char TAG[] = "ui_composer";
+    // Written by any task, under lock
+    portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+    ui_model pending = {};
+    idle pending_idle = idle::no;
+    std::atomic<uint32_t> pending_seq = 0;
+    // Overrides the posted screen's progress: pending_seq << 8 | percent, so
+    // progress counts only for the screen it was reported on. 0xff: none.
+    std::atomic<uint32_t> step_progress = 0xff;
+    // A script's screen over the posted one. Its header is made in poll(),
+    // from what the probe is doing then. post() ends it: the probe's own
+    // newer screen wins.
+    bool script_active = false;
+    ui_screens::script_level script_level = ui_screens::script_level::normal;
+    ui_model script = {};
+
+    // LVGL task only
+    ui_view view;
+    lv_timer_t *timer = nullptr;
+    uint32_t taken_seq = 0;
+    ui_model base = {};
+    idle base_idle = idle::no;
+    bool shown_script = false;
+    ui_screens::script_level shown_script_level = ui_screens::script_level::normal;
+    ui_model shown_script_model = {};
+
+    static constexpr char TAG[] = "ui_composer";
 };

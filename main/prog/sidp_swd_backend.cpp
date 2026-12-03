@@ -37,6 +37,7 @@ static const constexpr uint32_t CPUID_PART_M4 = 0xC24;
 
 static const constexpr uint32_t DFSR_BKPT = 1u << 1;
 static const constexpr uint32_t DFSR_CLEAR_ALL = 0x1F;
+static const constexpr uint8_t DP_CTRL_STAT_ADDR = 0x04;
 
 static const constexpr uint32_t FP_CTRL_KEY = 1u << 1;
 static const constexpr uint32_t FP_CTRL_ENABLE = 1u << 0;
@@ -77,16 +78,6 @@ static uint32_t core_reg_selector(uint16_t id)
     return id == sidp::ARM_REG_FPSCR ? CORE_REG_FPSCR : id;
 }
 
-static void drive_nrst(bool asserted)
-{
-#ifdef CONFIG_ESP_SWD_PHY_AXC2T245
-    // A high GPIO turns on the reset MOSFET.
-    gpio_set_level(static_cast<gpio_num_t>(CONFIG_ESP_SWD_NRST_PIN), asserted ? 1 : 0);
-#else
-    gpio_set_level(static_cast<gpio_num_t>(CONFIG_ESP_SWD_NRST_PIN), asserted ? 0 : 1);
-#endif
-}
-
 static uint32_t fpb_comparator(uint32_t address)
 {
     const uint32_t replace = (address & 2) != 0 ? FP_COMP_REPLACE_UPPER : FP_COMP_REPLACE_LOWER;
@@ -109,13 +100,13 @@ esp_err_t sidp_swd_backend::load_target()
     auto *asset = fw_asset_manager::instance();
     if (!asset->has_job() || asset->config().family != si::config::target_family::swd_cortex_m || !asset->config().has_algo) {
         ESP_LOGE(TAG, "load_target: the device needs a Cortex-M job to debug");
-        return ESP_ERR_INVALID_STATE;
+        return ESP_ERR_NOT_FOUND; // ATTACH answers NEEDS_CORTEX_M (INVALID_STATE would be BUSY)
     }
 
     const auto &cfg = asset->config();
     if (!cfg.algo.flash_start.has_value() || !cfg.algo.flash_end.has_value()) {
         ESP_LOGE(TAG, "load_target: the job has no flash address range");
-        return ESP_ERR_INVALID_STATE;
+        return ESP_ERR_NOT_FOUND;
     }
 
     const auto flash_flags = static_cast<sidp::memory_flag_t>(sidp::MEM_READ | sidp::MEM_EXECUTE);
@@ -133,19 +124,34 @@ esp_err_t sidp_swd_backend::load_target()
 
 esp_err_t sidp_swd_backend::attach(const sidp::attach_params_t &params, sidp::attach_info_t &info)
 {
+    if (yield_hook != nullptr && !yield_hook()) {
+        return ESP_ERR_INVALID_STATE; // an exclusive trap keeps the target
+    }
     if (connected) {
         ESP_LOGE(TAG, "attach: already connected");
         return ESP_ERR_INVALID_STATE;
     }
 
     auto ret = load_target();
+    if (ret == ESP_OK && !params.connect_under_reset) {
+        target_lines::end_boot_hold(); // a plain attach takes a target held from boot as it is
+    }
     ret = ret ?: claim_target();
     if (ret != ESP_OK) {
-        return ret;
+        // A programming run has the target: the session answers BUSY for INVALID_STATE
+        return ret == job_controller::ERR_RUNNING ? ESP_ERR_INVALID_STATE : ret;
     }
 
-    ret = params.connect_under_reset ? connect_under_reset(params.halt_after_attach)
-                                     : swd_init_debug(pdMS_TO_TICKS(SWD_LOCK_TIMEOUT_MS));
+    // Attach must not reset the target unless asked (sidp_backend.hpp); swd_init_debug()
+    // pulses nRST between retries, which wiped a sleeping target's state.
+    // Under reset it stays halted until the attach has read what it needs: a
+    // target that turns SWD off as soon as it runs would refuse those reads.
+    ret = params.connect_under_reset ? connect_under_reset(true) : swd_attach_debug(pdMS_TO_TICKS(SWD_LOCK_TIMEOUT_MS));
+    if (params.connect_under_reset) {
+        // The reset it went through ended any hold from boot (or the attach
+        // failed): what's left of the hold is its no-light-sleep lock
+        target_lines::end_boot_hold();
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "attach: cannot connect: %s", esp_err_to_name(ret));
         swd_off(); // Harmless when swd_host has already dropped the session
@@ -154,6 +160,12 @@ esp_err_t sidp_swd_backend::attach(const sidp::attach_params_t &params, sidp::at
     }
 
     ret = read_target_info(info);
+    if (ret == ESP_OK && params.connect_under_reset && !params.halt_after_attach) {
+        // The reset catch left VCATCH in DFSR: not a stop of the session's
+        ret = swd_write_word(DFSR_ADDR, DFSR_CLEAR_ALL);
+        ret = ret ?: write_control(0);
+        ret = ret == ESP_OK ? ESP_OK : link_error(ret);
+    }
     if (ret != ESP_OK) {
         swd_off();
         release_target();
@@ -290,6 +302,8 @@ esp_err_t sidp_swd_backend::detach(sidp::detach_action_t action)
         if (ret == ESP_OK) {
             // Firmware may turn SWD off as soon as it runs, before this write is acknowledged.
             (void)swd_write_word(DHCSR_ADDR, DBGKEY);
+            // Drop the debug power-up requests, or some parts keep their debug domain on in sleep.
+            (void)swd_write_dp(DP_CTRL_STAT_ADDR, 0);
         }
     }
     if (ret != ESP_OK) {
@@ -346,9 +360,9 @@ esp_err_t sidp_swd_backend::reset(sidp::reset_kind_t kind, bool halt_after, sidp
 
 void sidp_swd_backend::pulse_nrst()
 {
-    drive_nrst(true);
+    target_lines::drive_nrst(true);
     vTaskDelay(pdMS_TO_TICKS(RESET_PULSE_MS));
-    drive_nrst(false);
+    target_lines::drive_nrst(false);
 }
 
 esp_err_t sidp_swd_backend::finish_reset(bool halt_after, sidp::stop_detect_t &stop)
@@ -370,6 +384,7 @@ esp_err_t sidp_swd_backend::finish_reset(bool halt_after, sidp::stop_detect_t &s
         vTaskDelay(1);
     }
 
+    (void)set_reset_catch(false); // or the next reset, whoever's, would halt the core
     return ESP_ERR_TIMEOUT;
 }
 
@@ -454,7 +469,10 @@ esp_err_t sidp_swd_backend::halt(uint32_t timeout_ms, sidp::stop_detect_t &stop)
 esp_err_t sidp_swd_backend::resume(sidp::run_action_t action, uint64_t address)
 {
     const bool step = action == sidp::RUN_SINGLE_STEP;
-    auto ret = action == sidp::RUN_TO_ADDRESS ? install_run_to(address) : ESP_OK;
+    if (action == sidp::RUN_TO_ADDRESS && (address > UINT32_MAX || (address & 1) != 0)) {
+        return ESP_ERR_INVALID_ARG; // as apply_breakpoints(): a Thumb address, in the 32-bit space
+    }
+    auto ret = action == sidp::RUN_TO_ADDRESS ? install_run_to(static_cast<uint32_t>(address)) : ESP_OK;
     ret = ret ?: swd_write_word(DFSR_ADDR, DFSR_CLEAR_ALL);
 
     // Mask interrupts so a step executes the next instruction instead of an

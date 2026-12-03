@@ -7,16 +7,28 @@ menu "Soul Injector Configuration"
             Device model name
 
     config SI_DEVICE_BUILD
-        string "Device version"
-        default "1.0.0"
+        string "Hardware revision"
+        default ""
         help
-            Device version number
+            Board revision this firmware is built for, e.g. "8" or "7.1".
+            sdkconfig.defaults.<rev> sets it; `sidp-agent device info` shows it.
+            The firmware release version is in version.txt, not here.
 
     config SI_DISP_ENABLE
         bool "Enable display support"
         default y
         help
             Enable LCD display
+
+    config SI_SD_CARD
+        bool "SD card slot"
+        default n
+        help
+            The board has a microSD slot on the SDMMC slot 0 IO MUX pins
+            (CLK GPIO24, CMD GPIO25, D0-D3 GPIO20-23, 4-bit, external
+            pull-ups). The card is looked for at boot; a card set up by this
+            probe then keeps the jobs and the log in place of the internal
+            flash. See docs/en/sd-card.md.
 
     choice SI_DISP_PANEL_PORT
         prompt "Display panel port"
@@ -33,7 +45,7 @@ menu "Soul Injector Configuration"
 
     choice SI_DISP_PANEL_MODEL
         prompt "Display panel model"
-        default SI_DISP_PANEL_LHS154KC
+        default SI_DISP_PANEL_NT279VJ
 
         config SI_DISP_PANEL_LHS154KC
             bool
@@ -45,24 +57,12 @@ menu "Soul Injector Configuration"
             depends on SI_DISP_I80
             prompt "ZJY NFP190B 1.9 inch, ST7789v3, parallel port"
 
-        config SI_DISP_PANEL_NFP114H
-            bool
-            depends on SI_DISP_SPI
-            prompt "ZJY NFP114H 1.14 inch ST7789, SPI"
-
         config SI_DISP_PANEL_NT279VJ
             bool
             depends on SI_DISP_SPI
             prompt "JYC NT279VJ-C10-01-V1 2.79 inch NV3007, SPI"
 
     endchoice
-
-    config SI_DISP_PANEL_NFP114H_ALT_INIT_CFG
-        bool "Display: NFP114H: use alternative init settings"
-        depends on SI_DISP_PANEL_NFP114H
-        default n
-        help
-            Alternative VCOM and Gamma settings for NFP114H LCD
 
     config SI_DISP_PANEL_IO_SCLK
         int "Display SPI CLK pin"
@@ -182,9 +182,18 @@ menu "Soul Injector Configuration"
     config SI_DISP_PANEL_PWR
         int "Display power control"
         depends on SI_DISP_ENABLE
-        default 15
+        default -1
         help
-            LCD panel's power control
+            GPIO that switches the LCD panel's supply, or -1 when the supply
+            isn't switched. Used by the NT279VJ driver.
+
+    config SI_DISP_PANEL_PWR_ON_LEVEL
+        int "Display power control: level that turns the supply on"
+        depends on SI_DISP_ENABLE
+        range 0 1
+        default 0
+        help
+            0 for an active-low switch, such as Rev 8's P-FET.
 
     config SI_DISP_PANEL_BUFFER_SIZE
         int "Display buffer size"
@@ -381,5 +390,27 @@ menu "Soul Injector ESP32 Target Programming"
         help
             Host GPIO connected to the ESP32 target TX. Set to -1 on boards
             without this connection.
+
+endmenu
+
+menu "Soul Injector traps"
+
+    config SI_AGENT_INCIDENTS_MAX
+        int "Trap incidents kept"
+        depends on SI_JS_ENABLE
+        range 4 256
+        default 32
+
+    config SI_AGENT_INCIDENTS_KB
+        int "Space for trap incidents (KB of /data)"
+        depends on SI_JS_ENABLE
+        range 64 4096
+        default 512
+
+    config SI_AGENT_INCIDENTS_PER_HOUR
+        int "Incidents a trap records per hour unless it says otherwise"
+        depends on SI_JS_ENABLE
+        range 1 3600
+        default 12
 
 endmenu

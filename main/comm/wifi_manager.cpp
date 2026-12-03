@@ -44,6 +44,16 @@ esp_err_t wifi_manager::init(const char *ssid, const char *password)
     return ret;
 }
 
+void wifi_manager::deinit()
+{
+    // Each fails harmlessly for a step init() didn't get to
+    esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler);
+    esp_event_handler_unregister(IP_EVENT, ESP_EVENT_ANY_ID, &event_handler);
+    esp_wifi_stop();
+    esp_wifi_deinit();
+    got_ip.store(false);
+}
+
 int wifi_manager::get_rssi() const
 {
     int rssi = 0;

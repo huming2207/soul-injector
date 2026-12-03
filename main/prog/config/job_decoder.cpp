@@ -7,6 +7,8 @@
 #include <esp_log.h>
 #include <pb_decode.h>
 
+#include "asset_store.hpp"
+
 static const char *TAG = "job_decoder";
 
 using si::config::assert_level;
@@ -124,6 +126,39 @@ namespace
         return ESP_OK;
     }
 
+    // Same rules as sidp-agent: ascending ranges from offset 0, each covering
+    // whole sectors of its size, the last one up to flash_end.
+    esp_err_t validate_sectors(const si_job_FlashAlgorithm &algo)
+    {
+        const pb_size_t n = algo.sectors_count;
+        if (n == 0) {
+            // The page grid then: only a range that isn't one is refused
+            if (algo.has_flash_start && algo.has_flash_end && algo.flash_end <= algo.flash_start) {
+                ESP_LOGE(TAG, "algorithm '%s': flash_end 0x%lx isn't past flash_start 0x%lx", algo.name,
+                         (unsigned long)algo.flash_end, (unsigned long)algo.flash_start);
+                return ESP_ERR_INVALID_ARG;
+            }
+            return ESP_OK;
+        }
+        if (!algo.has_flash_start || !algo.has_flash_end || algo.flash_end <= algo.flash_start) {
+            ESP_LOGE(TAG, "algorithm '%s': sectors need the flash address range", algo.name);
+            return ESP_ERR_INVALID_STATE;
+        }
+        const uint32_t flash_len = algo.flash_end - algo.flash_start;
+        for (pb_size_t i = 0; i < n; i++) {
+            const si_job_SectorRange &r = algo.sectors[i];
+            const uint32_t next = i + 1 < n ? algo.sectors[i + 1].offset : flash_len;
+            bool ok = r.size != 0 && (i != 0 || r.offset == 0) && r.offset < next && next <= flash_len &&
+                      (next - r.offset) % r.size == 0;
+            if (!ok) {
+                ESP_LOGE(TAG, "algorithm '%s': sector range %u (offset 0x%lx, size 0x%lx) isn't whole sectors in order", algo.name,
+                         (unsigned)i, (unsigned long)r.offset, (unsigned long)r.size);
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+        return ESP_OK;
+    }
+
     esp_err_t validate_cortex_m(const si_job_Target &target, const algo_blob &blob)
     {
         const si_job_CortexM &cortex_m = target.cortex_m;
@@ -135,7 +170,8 @@ namespace
             ESP_LOGE(TAG, "algorithm '%s': page_size must be non-zero", cortex_m.algorithm.name);
             return ESP_ERR_INVALID_STATE;
         }
-        return validate_regions(target);
+        auto ret = validate_sectors(cortex_m.algorithm);
+        return ret ?: validate_regions(target);
     }
 
     esp_err_t validate_esp32(const si_job_Esp32 &esp32)
@@ -178,6 +214,50 @@ namespace
         return ESP_OK;
     }
 
+    bool has_steps(bool present, const si_job_Procedure &procedure)
+    {
+        return present && procedure.steps_count > 0;
+    }
+
+    esp_err_t validate_script(const si_job_Job &job)
+    {
+        if (!job.has_script) {
+            return ESP_OK;
+        }
+#if !CONFIG_SI_JS_ENABLE
+        ESP_LOGE(TAG, "job has a script, this firmware doesn't run scripts");
+        return ESP_ERR_NOT_SUPPORTED;
+#endif
+        if (!asset_store::is_valid_name(job.script.asset)) {
+            ESP_LOGE(TAG, "script asset name '%s' is invalid", job.script.asset);
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (job.script.sha256.size != 0 && job.script.sha256.size != asset_store::SHA256_LEN) {
+            ESP_LOGE(TAG, "script sha256 must be empty or 32 bytes");
+            return ESP_ERR_INVALID_SIZE;
+        }
+        if (has_steps(job.has_pre_program, job.pre_program) || has_steps(job.has_post_program, job.post_program)) {
+            ESP_LOGE(TAG, "a job has a script or pre/post procedures, not both");
+            return ESP_ERR_INVALID_STATE;
+        }
+        return ESP_OK;
+    }
+
+    esp_err_t validate_run_end(const si_job_Job &job)
+    {
+        for (si_job_RunEnd end : {job.on_pass, job.on_fail}) {
+            if (end < _si_job_RunEnd_MIN || end > _si_job_RunEnd_MAX) {
+                ESP_LOGE(TAG, "unknown run end %d", (int)end);
+                return ESP_ERR_NOT_SUPPORTED;
+            }
+            if (job.target.has_esp32 && end != si_job_RunEnd_RUN_END_DEFAULT) {
+                ESP_LOGE(TAG, "an ESP32 target is always reset at the end of a run; on_pass/on_fail are for Cortex-M");
+                return ESP_ERR_NOT_SUPPORTED;
+            }
+        }
+        return ESP_OK;
+    }
+
     esp_err_t validate_job(const si_job_Job &job, const algo_blob &blob)
     {
         if (job.schema_version != si_job_SchemaVersion_SCHEMA_VERSION_CURRENT) {
@@ -195,6 +275,8 @@ namespace
         auto ret = validate_self_tests(job.target);
         ret = ret ?: validate_procedure("pre-program", job.has_pre_program, job.pre_program);
         ret = ret ?: validate_procedure("post-program", job.has_post_program, job.post_program);
+        ret = ret ?: validate_script(job);
+        ret = ret ?: validate_run_end(job);
         if (ret != ESP_OK) {
             return ret;
         }
@@ -234,6 +316,11 @@ namespace
         dst.erased_byte_value = to_optional(src.has_erased_byte_value, src.erased_byte_value);
         dst.program_page_timeout_ms = to_optional(src.has_program_page_timeout_ms, src.program_page_timeout_ms);
         dst.erase_sector_timeout_ms = to_optional(src.has_erase_sector_timeout_ms, src.erase_sector_timeout_ms);
+        dst.sector_range_count = 0;
+        for (pb_size_t i = 0; i < src.sectors_count && i < flash_algorithm::MAX_SECTOR_RANGES; i++) {
+            dst.sectors[i] = {src.sectors[i].offset, src.sectors[i].size};
+            dst.sector_range_count++;
+        }
         dst.algo_bin = algo_bin;
         dst.algo_bin_len = algo_bin_len;
     }

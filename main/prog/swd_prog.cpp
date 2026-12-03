@@ -14,6 +14,8 @@
 
 #define TAG "swd_prog"
 
+static constexpr uint32_t DHCSR_ADDR = 0xE000EDF0; // DBG_HCSR is private to swd_host.c
+
 const si::config::flash_algorithm &swd_prog::algo()
 {
     return fw_asset_manager::instance()->config().algo;
@@ -40,6 +42,7 @@ esp_err_t swd_prog::connect_and_halt()
 
 esp_err_t swd_prog::load_flash_algorithm()
 {
+    algo_resident = false;
     swd_off();
     vTaskDelay(1);
     auto init_err = swd_init(pdMS_TO_TICKS(1000));
@@ -91,7 +94,64 @@ esp_err_t swd_prog::load_flash_algorithm()
 
     ESP_LOGI(TAG, "load_algo: OK");
     state = swd_def::FLASH_ALG_LOADED;
+    algo_resident = true;
+    resident_generation = fw_asset_manager::instance()->config().generation;
     return ESP_OK;
+}
+
+esp_err_t swd_prog::reuse_flash_algorithm()
+{
+    const si::config::flash_algorithm &fa = algo();
+    if (!algo_resident || state == swd_def::UNKNOWN || resident_generation != fw_asset_manager::instance()->config().generation ||
+        fa.load_address != code_start || fa.algo_bin_len != algo_bin_len) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    algo_resident = false; // until every step below passes
+
+    // Halted, and not reset since the last DHCSR read (S_RESET_ST is sticky
+    // until read; the algorithm calls read DHCSR after every call).
+    uint32_t dhcsr = 0;
+    auto ret = swd_read_word(DHCSR_ADDR, &dhcsr);
+    if (ret != ESP_OK || (dhcsr & S_HALT) == 0 || (dhcsr & (S_RESET_ST | S_LOCKUP)) != 0) {
+        ESP_LOGW(TAG, "reuse_algo: target not halted as left (DHCSR 0x%08lx, read 0x%x); loading again", (unsigned long)dhcsr, ret);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // The halt header and the stack canary lie outside the image, where only
+    // a write from someone else changes them.
+    uint32_t header = 0, canary = 0;
+    ret = swd_read_word(code_start - sizeof(uint32_t), &header);
+    ret = ret ?: swd_read_word(stack_bottom, &canary);
+    if (ret != ESP_OK || header != halt_header || canary != stack_canary) {
+        ESP_LOGW(TAG, "reuse_algo: halt header 0x%08lx, canary 0x%08lx changed since the algorithm was loaded (read 0x%x); loading again",
+                 (unsigned long)header, (unsigned long)canary, ret);
+        return ESP_ERR_INVALID_CRC;
+    }
+
+    // The image is written again whole: it may hold the algorithm's own
+    // variables (this STM32WL one keeps one in the padding after its code,
+    // below the yaml's data section), so reading it back can't tell a changed
+    // variable from damaged code. Writing it costs what reading it would, and
+    // leaves exactly what a reload does, minus the SWD restart and target reset.
+    ret = swd_write_memory(code_start, const_cast<uint8_t *>(fa.algo_bin), algo_bin_len);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "reuse_algo: rewriting the algorithm failed (0x%x); loading again", ret);
+        return ret;
+    }
+
+    state = swd_def::FLASH_ALG_LOADED;
+    algo_resident = true;
+    return ESP_OK;
+}
+
+bool swd_prog::overlaps_algorithm(uint32_t addr, size_t len) const
+{
+    if (!algo_resident || len == 0) {
+        return false;
+    }
+    const uint64_t start = code_start >= sizeof(uint32_t) ? code_start - sizeof(uint32_t) : 0; // header .. canary
+    const uint64_t end = uint64_t(stack_bottom) + sizeof(uint32_t);
+    return addr < end && uint64_t(addr) + len > start;
 }
 
 esp_err_t swd_prog::run_algo_init(swd_def::init_mode mode)
@@ -104,7 +164,9 @@ esp_err_t swd_prog::run_algo_init(swd_def::init_mode mode)
     );
     uint32_t retry_cnt = 3;
     while (retry_cnt > 0) {
-        if (load_flash_algorithm() != ESP_OK) {
+        if (reuse_flash_algorithm() == ESP_OK) {
+            ESP_LOGI(TAG, "algo_init: algorithm still loaded, image rewritten");
+        } else if (load_flash_algorithm() != ESP_OK) {
             ESP_LOGE(TAG, "algo_init: Failed when loading flash algorithm");
             return ESP_FAIL;
         }
@@ -139,6 +201,7 @@ esp_err_t swd_prog::run_algo_init(swd_def::init_mode mode)
 
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "algo_init: Failed when init algorithm, returned %d, retrying...", ret);
+            forget_algorithm();
             init(stack_size); // Re-init SWD as well (so that target will reset)
             retry_cnt -= 1;
         } else {
@@ -271,7 +334,10 @@ esp_err_t swd_prog::init(uint32_t _stack_size)
     const uint32_t planned_stack_bottom = next_multiple_of(planned_code_end + page * 2, 8);
     const uint32_t planned_stack_top = planned_stack_bottom + stack_size;
     const uint32_t min_end = planned_stack_top + page;
-    if (min_end < code_start_in_region || !ram->contains_range(code_start_in_region, min_end - code_start_in_region)) {
+    // From the halt header, which load_flash_algorithm() writes below code_start
+    const uint32_t header_at = code_start_in_region - sizeof(uint32_t);
+    if (code_start_in_region < sizeof(uint32_t) || min_end < code_start_in_region ||
+        !ram->contains_range(header_at, min_end - header_at)) {
         ESP_LOGE(
             TAG, "Algorithm RAM region 0x%08lx-0x%08lx too small: need 0x%08lx-0x%08lx (algo %zu + stack %lu + pages %lu)", ram->start, ram->end,
             code_start_in_region, min_end, fa_cfg.algo_bin_len, stack_size, page
@@ -286,27 +352,14 @@ esp_err_t swd_prog::init(uint32_t _stack_size)
     stack_canary = esp_random();
 
     ESP_LOGI(TAG, "Algorithm RAM region 0x%08lx-0x%08lx (selected by containment, %zu regions in map)", ram->start, ram->end, cfg.ram_region_count);
-    ESP_LOGI(TAG, "Init target");
-    auto ret = swd_init_debug(pdMS_TO_TICKS(1000));
+    ESP_LOGI(TAG, "Init and halt target");
+    // As load_flash_algorithm() below: firmware that turns SWD off or sleeps
+    // at boot is reached under reset
+    auto ret = connect_and_halt();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed when init");
+        ESP_LOGE(TAG, "Failed to connect and halt: 0x%x", ret);
         state = swd_def::UNKNOWN;
         return ret;
-    }
-
-    ESP_LOGI(TAG, "Halt target");
-    ret = swd_halt_target();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed when halting");
-        state = swd_def::UNKNOWN;
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    ret = swd_wait_until_halted();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Timeout when halting");
-        state = swd_def::UNKNOWN;
-        return ESP_ERR_INVALID_STATE;
     }
 
     if (load_flash_algorithm() != ESP_OK) {
@@ -330,6 +383,8 @@ esp_err_t swd_prog::init(uint32_t _stack_size)
     );
 
     state = swd_def::INITIALISED;
+    have_layout = true;
+    layout_generation = cfg.generation;
     return ESP_OK;
 }
 
@@ -379,6 +434,9 @@ esp_err_t swd_prog::erase_chip()
         ESP_LOGE(TAG, "Chip erase failed, fallback to sector erase");
 
         auto ret = run_algo_uninit(swd_def::ERASE);
+        // The sector erase starts from a reset and a fresh load, not from
+        // whatever state the failed EraseChip left the flash controller in
+        forget_algorithm();
         if (ret != ESP_OK)
             return ret;
 
@@ -437,6 +495,7 @@ esp_err_t swd_prog::self_test(uint32_t test_id, uint8_t *readout_buf, size_t rea
 
     if (swd_ret != ESP_OK) {
         ESP_LOGE(TAG, "Self-test function returned an unknown error");
+        state = swd_def::UNKNOWN;
         return ESP_FAIL;
     }
 
@@ -447,20 +506,14 @@ esp_err_t swd_prog::erase_sector(uint32_t start_addr, uint32_t end_addr)
 {
     const si::config::flash_algorithm &fa = algo();
 
-    // NOTE: sector granularity follows page_size, matching the historical
-    // behaviour (get_sector_size used to return page_size).
-    if (!fa.page_size.has_value() || !fa.pc_erase_sector.has_value() || !fa.flash_start.has_value()) {
-        ESP_LOGE(TAG, "Missing config for EraseSector (page_size/pc_erase_sector/flash start)");
+    // Every sector of the job's sector map (page_size sectors without one)
+    // that holds a byte of [start_addr, end_addr).
+    uint32_t first = 0, first_size = 0;
+    if (!fa.pc_erase_sector.has_value() || end_addr <= start_addr || !fa.sector_at(start_addr, &first, &first_size)) {
+        ESP_LOGE(TAG, "erase_sector: no EraseSector, or 0x%08lx-0x%08lx isn't in the flash", start_addr, end_addr);
         return ESP_ERR_INVALID_STATE;
     }
-
-    uint32_t flash_sector_size = fa.page_size.value();
-    uint32_t sector_cnt = (end_addr - start_addr) / flash_sector_size;
-    ESP_LOGI(TAG, "End addr 0x%lx, start addr 0x%lx, sector size %lu", end_addr, start_addr, flash_sector_size);
-    if ((end_addr - start_addr) % flash_sector_size != 0 || sector_cnt < 1) {
-        ESP_LOGE(TAG, "Misaligned sector address");
-        return ESP_ERR_INVALID_ARG;
-    }
+    ESP_LOGI(TAG, "erase_sector: 0x%08lx-0x%08lx, first sector 0x%08lx (%lu bytes)", start_addr, end_addr, first, first_size);
 
     if (state != swd_def::FLASH_ALG_INITED) {
         ESP_LOGW(TAG, "Flash alg not initialised, doing now");
@@ -483,16 +536,12 @@ esp_err_t swd_prog::erase_sector(uint32_t start_addr, uint32_t end_addr)
         return ESP_ERR_INVALID_STATE;
     }
 
-    for (uint32_t idx = 0; idx < sector_cnt; idx += 1) {
-        swd_ret = swd_flash_syscall_exec(
-            &syscall, fa.pc_erase_sector.value(),               // ErasePage PC = 173
-            fa.flash_start.value() + (idx * flash_sector_size), // r0 = flash base addr
-            0, 0, 0,                                            // r1, r2 = ignored
-            FLASHALGO_RETURN_BOOL, nullptr
-        );
-
+    uint32_t idx = 0, sector = 0, size = 0;
+    for (uint32_t a = start_addr; a < end_addr && fa.sector_at(a, &sector, &size); a = sector + size, idx++) {
+        swd_ret = swd_flash_syscall_exec(&syscall, fa.pc_erase_sector.value(), sector, 0, 0, 0, FLASHALGO_RETURN_BOOL, nullptr);
         if (swd_ret != ESP_OK) {
-            ESP_LOGE(TAG, "Erase function returned an unknown error");
+            ESP_LOGE(TAG, "erase_sector: sector 0x%08lx failed: 0x%x", sector, swd_ret);
+            state = swd_def::UNKNOWN;
             return ESP_FAIL;
         }
 
@@ -644,6 +693,11 @@ esp_err_t swd_prog::program_file(const char *path, uint32_t *len_written, uint32
     }
 
     uint32_t addr_offset = fa.flash_start.value() + (start_addr == UINT32_MAX ? 0 : start_addr);
+    if (fa.flash_end.has_value() && (addr_offset >= fa.flash_end.value() || len > fa.flash_end.value() - addr_offset)) {
+        ESP_LOGE(TAG, "program_file: %u bytes at 0x%08lx run past the flash's end, 0x%08lx", len, addr_offset, fa.flash_end.value());
+        fclose(file);
+        return ESP_ERR_INVALID_SIZE;
+    }
     ESP_LOGD(
         TAG, "program_file: page_size: %lu, pc_prg_page=0x%lx, flash_start_addr=0x%lx", fa.page_size.value(), fa.pc_program_page.value(),
         fa.flash_start.value()
@@ -660,7 +714,11 @@ esp_err_t swd_prog::program_file(const char *path, uint32_t *len_written, uint32
 
     ts = esp_timer_get_time() - ts;
     double speed = len / (static_cast<double>(ts) / 1000000.0);
-    ESP_LOGI(TAG, "program_file: OK, len=%lu, speed=%.2f bytes/sec", len, speed);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "program_file: OK, len=%lu, speed=%.2f bytes/sec", len, speed);
+    } else {
+        ESP_LOGE(TAG, "program_file: failed: 0x%x", ret);
+    }
 
     fclose(file);
     ret = ret ?: run_algo_uninit(swd_def::PROGRAM);
@@ -768,8 +826,12 @@ esp_err_t swd_prog::perform_double_buffered_program(FILE *file, uint32_t len, ui
         size_t read_len = fread(buf, 1, write_size, file);
         ESP_LOGD(TAG, "program_file: write size: %lu", write_size);
         if (read_len != write_size) {
-            ESP_LOGW(TAG, "Trying to read %lu bytes but got only %u bytes", write_size, read_len);
-            write_size = read_len;
+            // The length came from the file's size: a short read is an I/O
+            // error or a file that changed, never something to program
+            ESP_LOGE(TAG, "program_file: read %u of %lu bytes", read_len, write_size);
+            free(buf);
+            state = swd_def::UNKNOWN;
+            return ESP_FAIL;
         }
 
         curr_buf_addr = curr_buf == 0 ? stack_top : (stack_top + page_size);
@@ -813,6 +875,9 @@ esp_err_t swd_prog::perform_double_buffered_program(FILE *file, uint32_t len, ui
         }
 
         remain_len -= write_size;
+        if (on_progress != nullptr) {
+            on_progress(len - remain_len, len);
+        }
     }
 
     swd_ret = swd_flash_syscall_wait_result(FLASHALGO_RETURN_BOOL, nullptr);
@@ -844,8 +909,12 @@ esp_err_t swd_prog::perform_simple_program(FILE *file, uint32_t len, uint32_t pa
         size_t read_len = fread(buf, 1, write_size, file);
         ESP_LOGD(TAG, "program_file: write size: %lu", write_size);
         if (read_len != write_size) {
-            ESP_LOGW(TAG, "Trying to read %lu bytes but got only %u bytes", write_size, read_len);
-            write_size = read_len;
+            // The length came from the file's size: a short read is an I/O
+            // error or a file that changed, never something to program
+            ESP_LOGE(TAG, "program_file: read %u of %lu bytes", read_len, write_size);
+            free(buf);
+            state = swd_def::UNKNOWN;
+            return ESP_FAIL;
         }
 
         curr_buf_addr = stack_top;
@@ -880,6 +949,9 @@ esp_err_t swd_prog::perform_simple_program(FILE *file, uint32_t len, uint32_t pa
         }
 
         remain_len -= write_size;
+        if (on_progress != nullptr) {
+            on_progress(len - remain_len, len);
+        }
     }
 
     free(buf);
@@ -889,4 +961,200 @@ esp_err_t swd_prog::perform_simple_program(FILE *file, uint32_t len, uint32_t pa
 void swd_prog::reset_gpio()
 {
     swd_off();
+}
+
+
+esp_err_t swd_prog::ensure_layout()
+{
+    if (have_layout && layout_generation == fw_asset_manager::instance()->config().generation) {
+        return ESP_OK;
+    }
+    return init();
+}
+
+bool swd_prog::read_has_fpu()
+{
+    static constexpr uint32_t MVFR0_ADDR = 0xE000EF40;
+    uint32_t mvfr0 = 0;
+    if (swd_read_word(MVFR0_ADDR, &mvfr0) != ESP_OK) {
+        (void)swd_clear_errors(); // ARMv6-M has no MVFR0
+        return false;
+    }
+    return (mvfr0 & 0xF0) != 0; // single precision support
+}
+
+esp_err_t swd_prog::check_flash_args(flash_access op, uint32_t addr, uint32_t len, char *why, size_t why_len)
+{
+    const si::config::flash_algorithm &fa = algo();
+    if (!fa.flash_start.has_value() || !fa.flash_end.has_value() || !fa.page_size.has_value() || fa.page_size.value() == 0) {
+        ESP_LOGE(TAG, "flash: the algorithm has no flash range or page size");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if ((op == flash_access::erase && !fa.pc_erase_sector.has_value()) ||
+        (op == flash_access::write && !fa.pc_program_page.has_value())) {
+        ESP_LOGE(TAG, "flash: the algorithm has no %s function", op == flash_access::erase ? "EraseSector" : "ProgramPage");
+        return ESP_ERR_INVALID_STATE;
+    }
+    const uint32_t start = fa.flash_start.value(), end = fa.flash_end.value();
+    if (op == flash_access::erase) { // len counts sectors
+        uint32_t s = 0, size = 0;
+        if (len == 0) {
+            snprintf(why, why_len, "0 sectors");
+        } else if (!fa.sector_at(addr, &s, &size)) {
+            snprintf(why, why_len, "0x%08lx is outside the flash, 0x%08lx-0x%08lx", (unsigned long)addr, (unsigned long)start,
+                     (unsigned long)end);
+        } else if (s != addr) {
+            snprintf(why, why_len, "0x%08lx isn't the start of a sector (that one is 0x%08lx, %lu bytes)", (unsigned long)addr,
+                     (unsigned long)s, (unsigned long)size);
+        } else {
+            uint32_t a = addr, n = 0;
+            // Without a sector map the page grid may leave a last partial
+            // page: never erase past flash_end
+            while (n < len && fa.sector_at(a, &s, &size) && size <= end - s) {
+                a = s + size;
+                n++;
+            }
+            if (n == len) {
+                return ESP_OK;
+            }
+            snprintf(why, why_len, "%lu sectors from 0x%08lx run past the end of the flash (%lu fit)", (unsigned long)len,
+                     (unsigned long)addr, (unsigned long)n);
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (len == 0) {
+        snprintf(why, why_len, "length 0");
+    } else if (addr < start || addr >= end || len > end - addr) {
+        snprintf(why, why_len, "0x%08lx+%lu is outside the flash, 0x%08lx-0x%08lx", (unsigned long)addr, (unsigned long)len,
+                 (unsigned long)start, (unsigned long)end);
+    } else if (op == flash_access::write && len % 4 != 0) {
+        snprintf(why, why_len, "length %lu isn't a multiple of 4", (unsigned long)len);
+    } else if (op == flash_access::write && addr % 4 != 0) {
+        // A page boundary would split it into ProgramPage calls of 2 and 6 bytes
+        snprintf(why, why_len, "0x%08lx isn't 4-byte aligned", (unsigned long)addr);
+    } else {
+        return ESP_OK;
+    }
+    return ESP_ERR_INVALID_ARG;
+}
+
+esp_err_t swd_prog::erase_sectors(uint32_t addr, uint32_t count)
+{
+    char why[96] = "";
+    auto ret = ensure_layout();
+    ret = ret ?: check_flash_args(flash_access::erase, addr, count, why, sizeof(why));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "erase_sectors: %s", why[0] ? why : esp_err_to_name(ret));
+        return ret;
+    }
+    const si::config::flash_algorithm &fa = algo();
+
+    ret = run_algo_init(swd_def::ERASE);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    uint32_t a = addr, s = 0, size = 0;
+    for (uint32_t n = 0; n < count && fa.sector_at(a, &s, &size); n++, a = s + size) {
+        ret = swd_flash_syscall_exec(&syscall, fa.pc_erase_sector.value(), s, 0, 0, 0, FLASHALGO_RETURN_BOOL, nullptr);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "erase_sectors: sector 0x%08lx failed: 0x%x", s, ret);
+            state = swd_def::UNKNOWN;
+            return ret;
+        }
+    }
+    return run_algo_uninit(swd_def::ERASE);
+}
+
+esp_err_t swd_prog::write_range(uint32_t addr, const uint8_t *buf, uint32_t len)
+{
+    char why[80] = "";
+    auto ret = ensure_layout();
+    ret = ret ?: check_flash_args(flash_access::write, addr, len, why, sizeof(why));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "write_range: %s", why[0] ? why : esp_err_to_name(ret));
+        return ret;
+    }
+    const si::config::flash_algorithm &fa = algo();
+
+    ret = run_algo_init(swd_def::PROGRAM);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    const uint32_t page = fa.page_size.value(), base = fa.flash_start.value();
+    for (uint32_t done = 0; done < len;) {
+        uint32_t a = addr + done;
+        uint32_t n = std::min(page - (a - base) % page, len - done);
+        ret = swd_write_memory(stack_top, const_cast<uint8_t *>(buf + done), n);
+        ret = ret ?: swd_flash_syscall_exec(&syscall, fa.pc_program_page.value(), a, n, stack_top, 0, FLASHALGO_RETURN_BOOL, nullptr);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "write_range: %lu bytes at 0x%08lx failed: 0x%x", n, a, ret);
+            state = swd_def::UNKNOWN;
+            return ret;
+        }
+        done += n;
+    }
+    return run_algo_uninit(swd_def::PROGRAM);
+}
+
+esp_err_t swd_prog::call(uint32_t addr, const uint32_t args[4], uint32_t stack_top_in, uint32_t timeout_ms, bool (*cancelled)(), uint32_t *r0)
+{
+    const uint32_t bkpt = stack_top_in - 8; // returns here, stack below
+    const si::config::target_config &cfg = fw_asset_manager::instance()->config();
+    bool in_ram = false;
+    for (size_t i = 0; i < cfg.ram_region_count && !in_ram; i++) {
+        in_ram = cfg.ram_regions[i].contains_range(bkpt, 8);
+    }
+    if ((stack_top_in & 7) != 0 || !in_ram) {
+        ESP_LOGE(TAG, "call: stack top 0x%08lx isn't 8-aligned inside a RAM region of the job", stack_top_in);
+        return ESP_ERR_INVALID_ARG;
+    }
+    forget_algorithm(); // the target's own code runs, and may use any RAM
+
+    auto ret = swd_halt_target();
+    ret = ret ?: swd_wait_until_halted();
+    ret = ret ?: swd_write_word(bkpt, halt_header);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    const program_syscall_t sc = {.breakpoint = bkpt | 1, .static_base = 0, .stack_pointer = bkpt};
+    ret = swd_flash_syscall_exec_async(&sc, addr | 1, args[0], args[1], args[2], args[3]); // interrupts masked
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    const int64_t until = esp_timer_get_time() + timeout_ms * 1000LL;
+    for (;;) {
+        uint32_t dhcsr = 0;
+        ret = swd_read_word(DHCSR_ADDR, &dhcsr);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        if (dhcsr & S_HALT) {
+            break;
+        }
+        bool late = esp_timer_get_time() >= until;
+        if (late || (cancelled != nullptr && cancelled())) {
+            // Leave it halted, and confirmed so before saying so: interrupts
+            // stay masked until it is, then the mask goes, as after a return
+            if (swd_write_word(DHCSR_ADDR, DBGKEY | C_DEBUGEN | C_HALT | C_MASKINTS) == ESP_OK && swd_wait_until_halted() == ESP_OK) {
+                (void)swd_write_word(DHCSR_ADDR, DBGKEY | C_DEBUGEN | C_HALT);
+            }
+            ESP_LOGW(TAG, "call: 0x%08lx %s", addr, late ? "timed out" : "cancelled");
+            return late ? ESP_ERR_TIMEOUT : ESP_ERR_NOT_FINISHED;
+        }
+        vTaskDelay(1);
+    }
+
+    uint32_t pc = 0;
+    ret = swd_read_core_register(15, &pc);
+    ret = ret ?: swd_read_core_register(0, r0);
+    ret = ret ?: swd_write_word(DHCSR_ADDR, DBGKEY | C_DEBUGEN | C_HALT); // drop C_MASKINTS, stay halted
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if ((pc & ~1u) != bkpt) {
+        ESP_LOGE(TAG, "call: halted at 0x%08lx, not at the return breakpoint 0x%08lx (fault or BKPT?)", pc, bkpt);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }

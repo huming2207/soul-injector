@@ -8,7 +8,7 @@ SoulInjector is an ESP32-S31 based offline programmer. It supports:
 
 A PC with `sidp-agent` pushes the programming job and its firmware images over
 USB; after that the device programs targets on its own, on request or whenever
-a target is plugged in. Every run is recorded in a production log that the PC
+it detects a target (a button press, a harness, or a target answering on SWD). Every run is recorded in a production log that the PC
 collects later.
 
 ## Hardware revision builds
@@ -29,16 +29,32 @@ interface and uses the GPIO assignments from the Rev 7.1 KiCad schematic. Its
 NT279VJ-C10-01-V1 LCD uses the NV3007 panel driver and is enabled by default.
 
 Rev 8 keeps the Rev 7.1 GPIO assignments and moves the SWD/UART front end and
-the LCD to the adaptor board. The firmware does not support Rev 8 fully yet: it
-does not drive GPIO39, which powers the LCD, so the LCD stays blank. See the
-[Rev 8 hardware notes](rev8-hardware.md), including the changed programming
-connector wiring.
+the LCD to the adaptor board. The firmware switches the LCD's supply on through
+GPIO39 before it starts the panel. See the [Rev 8 hardware
+notes](rev8-hardware.md), including the changed programming connector wiring.
 
 ESP-IDF v6.1 ships FatFs with `f_expand()` disabled, which the production log
 needs. Until Espressif releases upstream commit `74a7a4b`, run
 `tools/patch-idf-fatfs.sh` once with `IDF_PATH` set (CI does the same). It sets
 `#define FF_USE_EXPAND 1` in `components/fatfs/src/ffconf.h`; without it the
 build fails to link with `undefined reference to 'f_expand'`.
+
+## Firmware version
+
+`version.txt` holds the release version: year, month and the release count
+within that month, so `2026.11.0` is the first release of November 2026 and
+`2026.11.1` the next. Raise it for each release. The build also records the
+commit it was built from, and whether the tree had uncommitted changes then
+(read on every build, not only at configure time). `sidp-agent device info`
+shows all three, plus the board revision the firmware was built for:
+
+```text
+Firmware: 2026.11.0 (da2f5bd)
+Hardware: Rev 8
+```
+
+A build from a tree with uncommitted changes reads `(da2f5bd, modified)`:
+don't ship those. The same line is the first thing the firmware logs at boot.
 
 ## Flash layout
 
@@ -66,7 +82,8 @@ log and settings; `data` and `log` are formatted on the next boot.
 ## Power
 
 The device runs from USB or its battery. On battery it uses automatic light
-sleep between runs and wakes when a target is plugged in or USB power returns.
+sleep between runs and wakes on the detect input or when USB power returns
+(with `--trigger swd` it wakes every 0.5 s to probe).
 It stays out of light sleep while:
 
 - USB power is present (`CONFIG_SI_USB_PLUG_DET_PIN`, GPIO35 on Rev 7.1: the

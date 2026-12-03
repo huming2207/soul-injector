@@ -25,11 +25,24 @@ sidp-agent job push --port /dev/ttyACM0 \
   the same file.
 - `--name` sets the name the device reports (default: the variant name);
   `--variant` selects a variant when `target.yaml` lists several.
-- `--auto` runs the job whenever a target is plugged in. Without it the job
-  only runs on `sidp-agent job run`. The setting survives reboots.
+- `--trigger` says what starts a run besides `sidp-agent job run`, which
+  always can:
+
+  | `--trigger` | A run starts when |
+  | ----------- | ----------------- |
+  | `falling` (default) | the detect input falls: the adaptor's button, or a harness tying it to GND |
+  | `rising` | the detect input rises |
+  | `swd` | a target starts answering on SWD. The device probes every 0.5 s (line reset and DP IDCODE: no reset, no halt); after a run it waits until the target has stopped answering for 1 s before the next. Paused while GDB, an agent session or a trap has the target |
+  | `manual` | nothing: only `job run` |
+
+  Runs start on edges, not levels: the input's level at boot starts nothing,
+  and an edge during a run is dropped. With `swd`, firmware that turns SWD
+  off or sleeps looks like a target that went away, and runs again if it
+  answers later; use an edge for such targets. The setting survives
+  restarts.
 
 Images the device already holds are not uploaded again, and pushing the job
-that is already active only updates `--auto`. To switch products, push the
+that is already active only updates `--trigger`. To switch products, push the
 other product's job; the previous one is replaced.
 
 ## Running and checking
@@ -38,7 +51,7 @@ other product's job; the previous one is replaced.
 sidp-agent job run --port /dev/ttyACM0 --wait   # one run; non-zero exit unless it passed
 sidp-agent job status --port /dev/ttyACM0       # job, trigger, last result
 sidp-agent job cancel --port /dev/ttyACM0       # stop the run in progress
-sidp-agent device info --port /dev/ttyACM0      # serial, firmware, free storage
+sidp-agent device info --port /dev/ttyACM0      # serial, firmware, hardware, free storage
 ```
 
 A cancelled run stops between programming stages and may leave the target
@@ -47,12 +60,16 @@ job or its files.
 
 ## What is stored on the device
 
-Under `/data`:
+On the SD card when one is set up for the probe, otherwise on the internal
+flash: see [SD card](sd-card.md). Under `/data`:
 
 - `job.pb`: the active job.
 - The images the job programs.
 - `<name>.part`: an upload in progress. Upload progress is kept in memory, so
   these are deleted when the device restarts.
+- `trap/`: the armed trap's module and settings, and `inc/`: the incidents
+  traps recorded, at most 512 KB of them by default. See
+  [Agent sessions](agent-sessions.md#traps).
 
 The production log is kept separately under `/log`.
 
@@ -66,7 +83,8 @@ damaged on the device is caught before the target is erased.
 
 Every run (pass, fail or cancelled) is recorded in the production log, together
 with each boot of the device and its reset reason. The log lives on its own
-2 MB `log` partition and survives reboots and job changes. Collect it with:
+volume, the 2 MB `log` partition of the internal flash or the 256 MB log
+partition of the SD card, and survives reboots and job changes. Collect it with:
 
 ```sh
 sidp-agent log pull --port /dev/ttyACM0 --output production.jsonl

@@ -21,10 +21,14 @@ set(SI_MAIN_SRCS
     "comm/modem_manager.cpp" "comm/modem_manager.hpp"
     "comm/quectel_dte.cpp" "comm/quectel_dte.hpp"
     "comm/sidp_service.cpp" "comm/sidp_service.hpp"
+    "comm/agent_service.cpp" "comm/agent_service.hpp"
+    "comm/incident_store.cpp" "comm/incident_store.hpp"
     "power/power_profiler.cpp" "power/power_profiler.hpp"
     "bootstrap_fsm.cpp" "bootstrap_fsm.hpp"
+    "storage/storage_media.cpp" "storage/storage_format.cpp" "storage/includes/storage_media.hpp"
+    "storage/sd_region.cpp" "storage/includes/sd_region.hpp"
     "driver/lcd/display_manager.cpp" "driver/lcd/display_manager.hpp"
-    "ui/ui_composer_noop.cpp" "ui/ui_composer_noop.hpp"
+    "ui/ui_composer_noop.cpp" "ui/ui_composer_noop.hpp" "ui/si_ui.hpp"
 )
 
 if(CONFIG_SI_SG_PROG_RIG)
@@ -37,16 +41,10 @@ if(CONFIG_SI_DISP_ENABLE)
     list(APPEND SI_MAIN_SRCS
         "driver/lcd/esp_lcd_panel_nv3007.c" "driver/lcd/esp_lcd_panel_nv3007.h"
         "driver/lcd/lhs154kc_panel.cpp" "driver/lcd/lhs154kc_panel.hpp"
-        "driver/lcd/nfp114h_panel.cpp" "driver/lcd/nfp114h_panel.hpp"
         "driver/lcd/nt279vj_panel.cpp" "driver/lcd/nt279vj_panel.hpp"
-        "ui/ui_composer_114.cpp" "ui/ui_composer_114.hpp"
-        "ui/ui_screen_progress_114.cpp" "ui/ui_screen_progress_114.hpp"
-        "ui/ui_screen_message_114.cpp" "ui/ui_screen_message_114.hpp"
-        "ui/ui_screen_current_114.cpp" "ui/ui_screen_current_114.hpp"
         "ui/ui_composer_279.cpp" "ui/ui_composer_279.hpp"
-        "ui/ui_screen_progress_279.cpp" "ui/ui_screen_progress_279.hpp"
-        "ui/ui_screen_message_279.cpp" "ui/ui_screen_message_279.hpp"
-        "ui/ui_screen_current_279.cpp" "ui/ui_screen_current_279.hpp"
+        "ui/ui_view.cpp" "ui/ui_view.hpp"
+        "ui/ui_screens.cpp" "ui/ui_model.hpp"
     )
 endif()
 
@@ -62,6 +60,7 @@ idf_component_register(
         "prog"
         "prog/includes"
         "prog/config"
+        "storage/includes"
         "comm"
         "power"
         "driver" "driver/lcd"
@@ -88,17 +87,19 @@ idf_component_register(
         "esp_lcd"
         "wear_levelling"
         "fatfs"
+        "sdmmc"
+        "esp_driver_sdmmc"
+        "esp_blockdev"
         "esp_app_format"
         "esp_wifi"
         "esp-mqtt"
-        "mbedtls"
         "soulinjector-common"
         "app_update"
         "ina228"
         "ina226"
         "esp_lvgl_port"
-        "spi_flash"
         "esp-serial-flasher"
+        "qjs_binder"
 
     REQUIRES
         "tinyusb"
@@ -106,3 +107,19 @@ idf_component_register(
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE "-Wno-deprecated-enum-enum-conversion" "-fpermissive")
+
+# si_build_info.h: the commit the firmware is built from. A target that always
+# runs, so the header follows commits and edits made after configure; the
+# script leaves the file alone when nothing changed.
+set(SI_BUILD_INFO_DIR "${CMAKE_CURRENT_BINARY_DIR}/si_build_info")
+set(SI_BUILD_INFO_H "${SI_BUILD_INFO_DIR}/si_build_info.h")
+idf_build_get_property(SI_PROJECT_DIR PROJECT_DIR)
+file(MAKE_DIRECTORY "${SI_BUILD_INFO_DIR}")
+add_custom_target(si_build_info
+    COMMAND ${CMAKE_COMMAND} -D "SRC_DIR=${SI_PROJECT_DIR}" -D "OUT=${SI_BUILD_INFO_H}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/build_info.cmake"
+    BYPRODUCTS "${SI_BUILD_INFO_H}"
+    COMMENT "Reading the firmware commit"
+    VERBATIM)
+add_dependencies(${COMPONENT_LIB} si_build_info)
+target_include_directories(${COMPONENT_LIB} PRIVATE "${SI_BUILD_INFO_DIR}")

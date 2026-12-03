@@ -171,18 +171,21 @@ esp_err_t asset_store::begin(const char *new_name, uint32_t new_size, const uint
     if (psa_hash_setup(&hash, PSA_ALG_SHA_256) != PSA_SUCCESS) {
         return ESP_FAIL;
     }
-    // The size is known: allocate the file in one contiguous run up front, so the
-    // FAT and the directory entry are not rewritten each time it grows. A
-    // fragmented volume may have no run that long; the file then grows as written.
+    // The size is known: allocate the file in one contiguous run up front and
+    // write it in place. The FAT and the directory entry then don't change
+    // while it is written, so a reset part way can't damage them. A file that
+    // grows as it is written would rewrite them for every cluster.
     unlink(part_path);
-    if (esp_vfs_fat_create_contiguous_file(BASE_PATH, part_path, new_size, true) == ESP_OK) {
-        fp = fopen(part_path, "r+b"); // "wb" would truncate it again
-    } else {
-        ESP_LOGW(TAG, "begin: no contiguous space for %s, growing it instead", new_name);
-        fp = fopen(part_path, "wb");
+    if (esp_vfs_fat_create_contiguous_file(BASE_PATH, part_path, new_size, true) != ESP_OK) {
+        ESP_LOGE(TAG, "begin: no free run of %lu bytes for %s", new_size, new_name);
+        unlink(part_path);
+        psa_hash_abort(&hash);
+        return ESP_ERR_NO_MEM;
     }
+    fp = fopen(part_path, "r+b"); // "wb" would truncate it again
     if (fp == nullptr) {
         ESP_LOGE(TAG, "begin: cannot create %s", part_path);
+        unlink(part_path); // the contiguous file may exist without its handle
         psa_hash_abort(&hash);
         return ESP_FAIL;
     }

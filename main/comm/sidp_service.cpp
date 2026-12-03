@@ -2,7 +2,9 @@
 
 #include <cstring>
 
+#include <agent.pb.h>
 #include <esp_app_desc.h>
+#include <si_build_info.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
@@ -21,17 +23,22 @@
 
 #include <atomic>
 
+#include "agent_service.hpp"
 #include "asset_store.hpp"
+#include "bootstrap_fsm.hpp"
 #include "job_controller.hpp"
 #include "net_config.hpp"
 #include "power_profiler.hpp"
 #include "prog_log.hpp"
+#include "qjs_binder.hpp"
 #include "sidp_swd_backend.hpp"
+#include "storage_media.hpp"
 #include "swd_prog.hpp"
 
 // The connection being served. Set by the service task around each connection;
 // the power sampler's sinks read it from their own task.
 static std::atomic<sidp::transport_intf *> active_transport{nullptr};
+static std::atomic<uint8_t> session_target_state{sidp::TARGET_DETACHED}; // for the display
 
 static bool send_debug_frame(std::span<const uint8_t> frame)
 {
@@ -40,16 +47,42 @@ static bool send_debug_frame(std::span<const uint8_t> frame)
 }
 
 // Power samples share the log queue: they are dropped, never queued ahead of debug traffic.
+// Unsolicited messages only to a peer that logged in (USB needs no login)
+static sidp::transport_intf *trusted_transport()
+{
+    return sidp_service::instance()->peer_logged_in() ? active_transport.load() : nullptr;
+}
+
 static esp_err_t send_power_data(std::span<const uint8_t> frame)
 {
-    auto *transport = active_transport.load();
+    auto *transport = trusted_transport();
     return transport != nullptr ? transport->write_message_log(frame) : ESP_ERR_INVALID_STATE;
 }
 
 static esp_err_t send_power_event(std::span<const uint8_t> frame)
 {
-    auto *transport = active_transport.load();
+    auto *transport = trusted_transport();
     return transport != nullptr ? transport->write_message(frame) : ESP_ERR_INVALID_STATE;
+}
+
+static void send_agent_notice(uint32_t newest_seq) // expendable: EVENT_READ has the events
+{
+    auto *transport = trusted_transport();
+    uint8_t buf[sizeof(sidp::msg_header_t) + si_agent_EventNotify_size] = {};
+    si_agent_EventNotify notice = {newest_seq};
+    pb_ostream_t out = pb_ostream_from_buffer(buf + sizeof(sidp::msg_header_t), si_agent_EventNotify_size);
+    if (transport == nullptr || !pb_encode(&out, si_agent_EventNotify_fields, &notice)) {
+        return;
+    }
+    sidp::msg_header_t header = {};
+    header.version = sidp::PROTOCOL_VERSION;
+    header.kind = sidp::KIND_LOG_STREAM;
+    header.opcode = sidp::OP_AGENT_EVENT;
+    memcpy(buf, &header, sizeof(header));
+    std::span<uint8_t> message(buf, sizeof(sidp::msg_header_t) + out.bytes_written);
+    if (sidp::crc32_hasher::set_message_crc(message)) {
+        transport->write_message_log(message);
+    }
 }
 
 esp_err_t sidp_service::init(const char *_serial)
@@ -77,6 +110,8 @@ esp_err_t sidp_service::init(const char *_serial)
     if (ret != ESP_OK && ret != ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGW(TAG, "init: power profiler unavailable: %s", esp_err_to_name(ret));
     }
+
+    agent_service::instance()->init(send_agent_notice); // without PSRAM, agent requests get STATUS_NO_SCRIPTS
 
     // Debug requests use SWD, so this shares the flasher's core. It sits above the
     // flasher in priority so that requests are still answered during a run.
@@ -112,6 +147,7 @@ esp_err_t sidp_service::start_network()
     ret = esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "net", &net_pm_lock);
     ret = ret ?: wifi.init(net_cfg.wifi_ssid, net_cfg.wifi_password);
     if (ret != ESP_OK) {
+        abandon_network();
         return ret;
     }
 
@@ -119,9 +155,37 @@ esp_err_t sidp_service::start_network()
     // socket and turn Nagle's algorithm off on it.
     esp_transport_handle_t tcp = esp_transport_tcp_init();
     esp_transport_handle_t ws_layer = tcp != nullptr ? esp_transport_ws_init(tcp) : nullptr;
-    if (ws_layer == nullptr) {
-        return ESP_ERR_NO_MEM;
+    ret = ws_layer != nullptr ? start_websocket(tcp, ws_layer) : ESP_ERR_NO_MEM;
+    if (ret != ESP_OK) {
+        // Nothing keeps them now: the client never frees a transport it was
+        // given, and the WebSocket layer doesn't free its TCP one
+        if (ws_layer != nullptr) {
+            esp_transport_destroy(ws_layer);
+        }
+        if (tcp != nullptr) {
+            esp_transport_destroy(tcp);
+        }
+        abandon_network();
+        return ret;
     }
+
+    net_started = true;
+    ESP_LOGI(TAG, "start_network: server %s, device ID %s", net_cfg.server_url, device_id);
+    return ESP_OK;
+}
+
+// A start that failed part way: WiFi off and the lock gone, as if never started
+void sidp_service::abandon_network()
+{
+    wifi.deinit();
+    if (net_pm_lock != nullptr) {
+        esp_pm_lock_delete(net_pm_lock);
+        net_pm_lock = nullptr;
+    }
+}
+
+esp_err_t sidp_service::start_websocket(esp_transport_handle_t tcp, esp_transport_handle_t ws_layer)
+{
     esp_transport_keep_alive_t keep_alive = {
         .keep_alive_enable = true,
         .keep_alive_idle = KEEP_ALIVE_IDLE_SEC,
@@ -138,7 +202,7 @@ esp_err_t sidp_service::start_network()
     ws_layer_cfg.ws_path = path != nullptr ? path : "/";
     ws_layer_cfg.headers = ws_headers;
     ws_layer_cfg.propagate_control_frames = true; // As the client sets for its own transport
-    ret = esp_transport_ws_set_config(ws_layer, &ws_layer_cfg);
+    esp_err_t ret = esp_transport_ws_set_config(ws_layer, &ws_layer_cfg);
     if (ret != ESP_OK) {
         return ret;
     }
@@ -149,14 +213,7 @@ esp_err_t sidp_service::start_network()
     ws_cfg.ext_transport = ws_layer;
     ws_cfg.network_timeout_ms = NET_TIMEOUT_MS;
     ws_cfg.pingpong_timeout_sec = PONG_TIMEOUT_SEC;
-    ret = sidp::websocket_transport::instance().init(ws_cfg);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-
-    net_started = true;
-    ESP_LOGI(TAG, "start_network: server %s, device ID %s", net_cfg.server_url, device_id);
-    return ESP_OK;
+    return sidp::websocket_transport::instance().init(ws_cfg); // on failure it has let go of ws_layer
 }
 
 bool sidp_service::serve_network()
@@ -283,6 +340,12 @@ sidp::status_t sidp_service::op_login(std::span<const uint8_t> payload, pb_ostre
     if (login == nullptr) {
         return sidp::STATUS_UNSUPPORTED; // USB needs no login
     }
+    // One try a second after a failure, without stopping this task (trap
+    // watches and the USB link run on it): refused, not delayed
+    if (esp_timer_get_time() < login_retry_us) {
+        logged_in = false;
+        return sidp::STATUS_UNAUTHORIZED;
+    }
 
     const protocomm_security2_params_t params = {
         .salt = reinterpret_cast<const char *>(net_cfg.password_salt.bytes),
@@ -302,7 +365,7 @@ sidp::status_t sidp_service::op_login(std::span<const uint8_t> payload, pb_ostre
         ESP_LOGW(TAG, "op_login: login failed");
         protocomm_security2.close_transport_session(login, LOGIN_SESSION_ID);
         protocomm_security2.new_transport_session(login, LOGIN_SESSION_ID);
-        vTaskDelay(pdMS_TO_TICKS(LOGIN_FAIL_DELAY_MS));
+        login_retry_us = esp_timer_get_time() + LOGIN_FAIL_DELAY_MS * 1000LL;
         return sidp::STATUS_UNAUTHORIZED;
     }
 
@@ -403,9 +466,23 @@ void sidp_service::task_handler(void *ctx)
             svc->run_session(usb);
             ESP_LOGI(TAG, "USB connection closed");
         } else if (!svc->serve_network()) {
-            vTaskDelay(pdMS_TO_TICKS(ACCEPT_POLL_MS));
+            agent_service::instance()->idle(ACCEPT_POLL_MS);
         }
     }
+}
+
+sidp_service::link sidp_service::connected_link()
+{
+    auto *transport = active_transport.load(std::memory_order_relaxed);
+    if (transport == nullptr) {
+        return link::none;
+    }
+    return transport == &sidp::cdc_slip_transport::instance() ? link::usb : link::network;
+}
+
+sidp::target_state_t sidp_service::debug_state()
+{
+    return static_cast<sidp::target_state_t>(session_target_state.load(std::memory_order_relaxed));
 }
 
 void sidp_service::run_session(sidp::transport_intf &transport)
@@ -425,6 +502,7 @@ void sidp_service::run_session(sidp::transport_intf &transport)
         ESP_LOGE(TAG, "run_session: no memory for the debug session");
     }
 
+    agent_service::instance()->connection_closed(); // so does an agent session; a trap carries on
     // A measurement belongs to its connection.
     si_power_StopResponse stopped = si_power_StopResponse_init_zero;
     power_profiler::instance()->stop(stopped);
@@ -442,6 +520,7 @@ void sidp_service::run_session(sidp::transport_intf &transport)
         vTaskDelay(pdMS_TO_TICKS(CLEANUP_RETRY_MS));
     }
 
+    session_target_state.store(sidp::TARGET_DETACHED, std::memory_order_relaxed);
     end_login();
     active_transport.store(nullptr);
     if (network) {
@@ -451,9 +530,13 @@ void sidp_service::run_session(sidp::transport_intf &transport)
 
 void sidp_service::serve_connection(sidp::transport_intf &transport, sidp::sidp_session &session)
 {
+    auto *agent = agent_service::instance();
     while (!transport.needs_disconnect() && !session.needs_disconnect()) {
         // A running target has to be checked often so that a stop is reported promptly.
-        const uint32_t timeout_ms = session.get_state() == sidp::TARGET_RUNNING ? RUNNING_POLL_MS : READ_TIMEOUT_MS;
+        uint32_t timeout_ms = session.get_state() == sidp::TARGET_RUNNING ? RUNNING_POLL_MS : READ_TIMEOUT_MS;
+        if (agent->active()) {
+            timeout_ms = agent_service::POLL_MS; // watches poll the target
+        }
 
         uint8_t *frame = nullptr;
         size_t frame_len = 0;
@@ -466,6 +549,8 @@ void sidp_service::serve_connection(sidp::transport_intf &transport, sidp::sidp_
         }
 
         session.handle_poll();
+        session_target_state.store(session.get_state(), std::memory_order_relaxed);
+        agent->service();
         if (other_link_wins(transport)) {
             return;
         }
@@ -494,6 +579,15 @@ void sidp_service::handle_frame(sidp::transport_intf &transport, sidp::sidp_sess
     }
 
     constexpr size_t prefix_len = sizeof(sidp::msg_header_t) + sizeof(sidp::response_prefix_t);
+    auto *agent = agent_service::instance();
+    if (agent_service::is_agent_opcode(header.opcode) && !agent->frame_buffer().empty()) {
+        auto buf = agent->frame_buffer(); // responses up to a whole frame
+        pb_ostream_t out = pb_ostream_from_buffer(buf.data() + prefix_len, buf.size() - prefix_len);
+        auto status = agent->handle(header.opcode, frame.subspan(sizeof(sidp::msg_header_t)), out);
+        send_frame(transport, header, status, status == sidp::STATUS_OK ? out.bytes_written : 0, buf.data());
+        return;
+    }
+
     pb_ostream_t out = pb_ostream_from_buffer(tx_buf + prefix_len, TX_BUF_SIZE - prefix_len);
     auto status = dispatch(header.opcode, frame.subspan(sizeof(sidp::msg_header_t)), out);
     send_response(transport, header, status, status == sidp::STATUS_OK ? out.bytes_written : 0);
@@ -538,26 +632,39 @@ sidp::status_t sidp_service::dispatch(uint16_t opcode, std::span<const uint8_t> 
         return op_net_status(out);
     case sidp::OP_LOGIN:
         return op_login(payload, out);
+    case sidp::OP_STORAGE_INFO:
+        return op_storage_info(out);
+    case sidp::OP_STORAGE_FORMAT:
+        return op_storage_format(payload);
     default:
+        if (agent_service::is_agent_opcode(opcode)) {
+            return agent_service::instance()->handle(opcode, payload, out); // no PSRAM buffers: says why
+        }
         return sidp::STATUS_UNSUPPORTED;
     }
 }
 
 void sidp_service::send_response(sidp::transport_intf &transport, const sidp::msg_header_t &request, sidp::status_t status, size_t payload_len)
 {
-    auto &header = *reinterpret_cast<sidp::msg_header_t *>(tx_buf);
+    send_frame(transport, request, status, payload_len, tx_buf);
+}
+
+void sidp_service::send_frame(sidp::transport_intf &transport, const sidp::msg_header_t &request, sidp::status_t status, size_t payload_len,
+                              uint8_t *buf)
+{
+    auto &header = *reinterpret_cast<sidp::msg_header_t *>(buf);
     header.version = sidp::PROTOCOL_VERSION;
     header.kind = sidp::KIND_RESPONSE;
     header.opcode = request.opcode;
     header.request_id = request.request_id;
-    auto &prefix = *reinterpret_cast<sidp::response_prefix_t *>(tx_buf + sizeof(sidp::msg_header_t));
+    auto &prefix = *reinterpret_cast<sidp::response_prefix_t *>(buf + sizeof(sidp::msg_header_t));
     prefix.status = status;
 
     if (status != sidp::STATUS_OK) {
         ESP_LOGW(TAG, "request %lu op 0x%04x: status %ld", request.request_id, request.opcode, (long)status);
     }
 
-    std::span<uint8_t> response(tx_buf, sizeof(sidp::msg_header_t) + sizeof(sidp::response_prefix_t) + payload_len);
+    std::span<uint8_t> response(buf, sizeof(sidp::msg_header_t) + sizeof(sidp::response_prefix_t) + payload_len);
     if (!sidp::crc32_hasher::set_message_crc(response) || transport.write_message(response) != ESP_OK) {
         // The transport latches itself closed; serve_connection() then exits.
         ESP_LOGE(TAG, "send_response: cannot queue response");
@@ -608,6 +715,9 @@ sidp::status_t sidp_service::op_device_info(pb_ostream_t &out)
     si_manage_DeviceInfo info = si_manage_DeviceInfo_init_zero;
     strlcpy(info.serial, serial, sizeof(info.serial));
     strlcpy(info.firmware_version, esp_app_get_description()->version, sizeof(info.firmware_version));
+    strlcpy(info.firmware_commit, SI_FW_COMMIT, sizeof(info.firmware_commit));
+    info.firmware_modified = SI_FW_MODIFIED;
+    strlcpy(info.hardware, CONFIG_SI_DEVICE_BUILD, sizeof(info.hardware));
 
     uint64_t total_bytes = 0, free_bytes = 0;
     if (esp_vfs_fat_info(asset_store::BASE_PATH, &total_bytes, &free_bytes) == ESP_OK) {
@@ -615,7 +725,47 @@ sidp::status_t sidp_service::op_device_info(pb_ostream_t &out)
         info.storage_free_kb = free_bytes / 1024;
     }
     prog_log::instance()->get_info(info);
+    const auto js = qjs_binder::js_host::instance()->engine();
+    strlcpy(info.js_version, js.version, sizeof(info.js_version));
+    info.js_arena_kb = js.version[0] ? js.arena_kb : 0;
+    info.js_network = js.version[0] && js.network;
     return encode(out, si_manage_DeviceInfo_fields, &info);
+}
+
+sidp::status_t sidp_service::op_storage_info(pb_ostream_t &out)
+{
+    si_manage_StorageInfo info = si_manage_StorageInfo_init_zero;
+    storage_media::instance()->get_info(info);
+    return encode(out, si_manage_StorageInfo_fields, &info);
+}
+
+sidp::status_t sidp_service::op_storage_format(std::span<const uint8_t> payload)
+{
+    // Erasing a card takes someone at the probe's USB port
+    if (connected_link() == link::network) {
+        return sidp::STATUS_UNSUPPORTED;
+    }
+    si_manage_StorageFormatRequest request = si_manage_StorageFormatRequest_init_zero;
+    if (!decode(payload, si_manage_StorageFormatRequest_fields, &request)) {
+        return sidp::STATUS_INVALID_ARGUMENT;
+    }
+
+    // The trap is kept on the storage being replaced: disarm it first, as for a job push
+    if (agent_service::instance()->trap_armed()) {
+        return sidp::STATUS_TRAP_ARMED;
+    }
+    // Held until the restart: no run, session or job push in between
+    auto *jobs = job_controller::instance();
+    if (jobs->hold_for_restart() != ESP_OK) {
+        return sidp::STATUS_BUSY;
+    }
+    const esp_err_t ret = storage_media::instance()->request_format(request.token);
+    if (ret != ESP_OK) {
+        jobs->release_restart_hold();
+        return to_status(ret);
+    }
+    bootstrap_fsm::instance()->request_restart();
+    return sidp::STATUS_OK;
 }
 
 sidp::status_t sidp_service::op_set_time(std::span<const uint8_t> payload)
@@ -654,9 +804,22 @@ sidp::status_t sidp_service::op_asset_write(std::span<const uint8_t> payload)
     return to_status(asset_store::instance()->write(offset, data.data(), data.size()));
 }
 
+// A job can't change under a trap, in either mode (the trap's target comes
+// from the job): the push is refused until the trap is disarmed.
+sidp::status_t sidp_service::job_change_status(esp_err_t ret)
+{
+    if (ret == job_controller::ERR_RUNNING && agent_service::instance()->trap_has_target()) {
+        return sidp::STATUS_TRAP_ARMED;
+    }
+    return to_status(ret);
+}
+
 sidp::status_t sidp_service::op_asset_commit()
 {
-    return to_status(job_controller::instance()->commit_asset());
+    if (agent_service::instance()->trap_armed()) {
+        return sidp::STATUS_TRAP_ARMED; // Q10: held or not, a push needs a disarm first
+    }
+    return job_change_status(job_controller::instance()->commit_asset());
 }
 
 sidp::status_t sidp_service::op_job_set(std::span<const uint8_t> payload)
@@ -665,7 +828,10 @@ sidp::status_t sidp_service::op_job_set(std::span<const uint8_t> payload)
     if (!decode(payload, si_manage_JobSetRequest_fields, &request)) {
         return sidp::STATUS_INVALID_ARGUMENT;
     }
-    return to_status(job_controller::instance()->set_job(request.sha256, request.trigger));
+    if (agent_service::instance()->trap_armed()) {
+        return sidp::STATUS_TRAP_ARMED; // Q10: held or not, a push needs a disarm first
+    }
+    return job_change_status(job_controller::instance()->set_job(request.sha256, request.trigger));
 }
 
 sidp::status_t sidp_service::op_job_get(pb_ostream_t &out)
@@ -678,9 +844,20 @@ sidp::status_t sidp_service::op_job_get(pb_ostream_t &out)
 sidp::status_t sidp_service::op_job_run_once(pb_ostream_t &out)
 {
     si_manage_JobRunOnceResponse response = si_manage_JobRunOnceResponse_init_zero;
+    // Asked before the trap makes way: a trap paused for a run that is then
+    // refused restarts from its module file, which is on the lost card too
+    if (!storage_media::instance()->usable()) {
+        return sidp::STATUS_STORAGE_LOST;
+    }
+    if (!agent_service::instance()->make_way_for_run()) {
+        return sidp::STATUS_TRAP_ARMED;
+    }
     auto ret = job_controller::instance()->request_run(&response.run_id);
     if (ret == job_controller::ERR_LOG_FULL) {
         return sidp::STATUS_LOG_FULL;
+    }
+    if (ret == job_controller::ERR_STORAGE_LOST) {
+        return sidp::STATUS_STORAGE_LOST;
     }
     if (ret != ESP_OK) {
         return to_status(ret);
@@ -775,6 +952,10 @@ sidp::status_t sidp_service::op_net_config_set(std::span<const uint8_t> payload)
 {
     // Accepted over the network too, after the login; a lockdown mode that
     // refuses it there may come later.
+#ifndef CONFIG_SI_NETWORK_ENABLE
+    (void)payload;
+    return sidp::STATUS_UNSUPPORTED; // this firmware has no network to use it (Rev 7.1)
+#endif
     si_manage_NetConfig cfg = si_manage_NetConfig_init_zero;
     if (!decode(payload, si_manage_NetConfig_fields, &cfg)) {
         return sidp::STATUS_INVALID_ARGUMENT;

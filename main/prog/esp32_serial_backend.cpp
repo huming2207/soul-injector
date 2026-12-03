@@ -156,8 +156,27 @@ esp_err_t esp32_serial_backend::begin_session()
 {
     // Pre-program procedures run before detect(), so prepare only the control
     // pins here. Opening the UART or entering download mode remains detect()'s
-    // responsibility.
+    // responsibility. Connected (POST_PROGRAM after a run): the pins are set
+    // and the target sits in the stub, which touching them could reset.
+    if (connected) {
+        return ESP_OK;
+    }
     return prepare_control_pins();
+}
+
+// Output at its idle level without a glitch: the level is latched before the
+// output turns on, and the pull agrees with it (gpio_reset_pin() would pull
+// the pin up for a moment, which asserts an active-high reset or boot line).
+static esp_err_t setup_control_pin(gpio_num_t pin, int idle_level)
+{
+    gpio_config_t io_cfg = {};
+    io_cfg.pin_bit_mask = BIT64(pin);
+    io_cfg.mode = GPIO_MODE_OUTPUT;
+    io_cfg.pull_up_en = idle_level ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
+    io_cfg.pull_down_en = idle_level ? GPIO_PULLDOWN_DISABLE : GPIO_PULLDOWN_ENABLE;
+    io_cfg.intr_type = GPIO_INTR_DISABLE;
+    esp_err_t ret = gpio_set_level(pin, idle_level);
+    return ret ?: gpio_config(&io_cfg);
 }
 
 esp_err_t esp32_serial_backend::prepare_control_pins()
@@ -176,10 +195,7 @@ esp_err_t esp32_serial_backend::prepare_control_pins()
     }
 #endif
 
-    esp_err_t ret = gpio_reset_pin(reset_pin);
-    ret = ret ?: gpio_set_pull_mode(reset_pin, GPIO_PULLUP_ONLY);
-    ret = ret ?: gpio_set_level(reset_pin, reset_deasserted);
-    ret = ret ?: gpio_set_direction(reset_pin, GPIO_MODE_OUTPUT);
+    esp_err_t ret = setup_control_pin(reset_pin, reset_deasserted);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "session: cannot configure target reset GPIO %d: %s", (int)reset_pin, esp_err_to_name(ret));
         return ret;
@@ -188,10 +204,7 @@ esp_err_t esp32_serial_backend::prepare_control_pins()
 #if CONFIG_ESP_SWD_BOOT_PIN >= 0
     const gpio_num_t boot_pin = (gpio_num_t)CONFIG_ESP_SWD_BOOT_PIN;
     const int boot_deasserted = cfg.boot_assert_level == si::config::assert_level::high ? 0 : 1;
-    ret = gpio_reset_pin(boot_pin);
-    ret = ret ?: gpio_set_pull_mode(boot_pin, GPIO_PULLUP_ONLY);
-    ret = ret ?: gpio_set_level(boot_pin, boot_deasserted);
-    ret = ret ?: gpio_set_direction(boot_pin, GPIO_MODE_OUTPUT);
+    ret = setup_control_pin(boot_pin, boot_deasserted);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "session: cannot configure target boot GPIO %d: %s", (int)boot_pin, esp_err_to_name(ret));
         return ret;
@@ -532,6 +545,14 @@ esp_err_t esp32_serial_backend::program_one_image(const char *path, uint32_t off
             return loader_err_to_esp(err);
         }
         file_remaining -= want;
+        if (on_progress != nullptr) { // across all the job's images when their sizes are known
+            const uint32_t done = real_len - file_remaining;
+            if (progress_total != 0) {
+                on_progress(progress_base + done, progress_total);
+            } else {
+                on_progress(done, real_len);
+            }
+        }
     }
     fclose(file);
 
@@ -649,15 +670,31 @@ esp_err_t esp32_serial_backend::program(uint32_t *written_len)
     }
 
     const si::config::target_config &cfg = fw_asset_manager::instance()->config();
+    // One progress bar for all the images: their sizes up front. A size we
+    // can't get falls back to each image's own 0..100 %.
+    progress_base = 0;
+    progress_total = 0;
+    for (size_t i = 0; i < cfg.image_count; i++) {
+        struct stat st = {};
+        if (stat(cfg.images[i].path, &st) != 0 || st.st_size <= 0 ||
+            static_cast<uint64_t>(st.st_size) > UINT32_MAX - progress_total) {
+            progress_total = 0;
+            break;
+        }
+        progress_total += static_cast<uint32_t>(st.st_size);
+    }
     uint32_t total = 0;
     for (size_t i = 0; i < cfg.image_count; i++) {
         uint32_t one = 0;
         ret = program_one_image(cfg.images[i].path, cfg.images[i].offset, &one);
         if (ret != ESP_OK) {
+            progress_total = 0;
             return ret;
         }
         total += one;
+        progress_base += one;
     }
+    progress_total = 0;
 
     if (written_len != nullptr) {
         *written_len = total;
@@ -765,6 +802,114 @@ esp_err_t esp32_serial_backend::write_mem32(uint32_t addr, uint32_t val)
     esp_loader_error_t err = esp_loader_write_register(&loader, addr, val);
     if (err != ESP_LOADER_SUCCESS) {
         ESP_LOGE(TAG, "write_mem32: register write @ 0x%08lx failed: %s", addr, loader_err_str(err));
+    }
+    return loader_err_to_esp(err);
+}
+
+esp_err_t esp32_serial_backend::check_flash_range(const char *what, uint32_t addr, size_t len)
+{
+    if (!connected) {
+        ESP_LOGE(TAG, "%s: target not connected; flash access is only available after detect()", what);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (len == 0 || addr > flash_limit || len > flash_limit - addr) {
+        ESP_LOGE(TAG, "%s: 0x%08lx+%u is outside the %lu bytes of flash", what, addr, (unsigned)len, (unsigned long)flash_limit);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp32_serial_backend::flash_check(flash_op op, uint32_t addr, size_t len, char *why, size_t why_len)
+{
+    if (!connected) {
+        ESP_LOGE(TAG, "flash: target not connected; flash access is only available after detect()");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (op == flash_op::erase) { // len counts 4 KB sectors
+        if (len == 0) {
+            snprintf(why, why_len, "0 sectors");
+        } else if (addr % 4096 != 0 || addr >= flash_limit) {
+            snprintf(why, why_len, "0x%08lx isn't the start of a 4 KB sector in the %lu bytes of flash", (unsigned long)addr,
+                     (unsigned long)flash_limit);
+        } else if (len > (flash_limit - addr) / 4096) {
+            snprintf(why, why_len, "%u sectors from 0x%08lx run past the end of the flash", (unsigned)len, (unsigned long)addr);
+        } else {
+            return ESP_OK;
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (len == 0) {
+        snprintf(why, why_len, "length 0");
+    } else if (addr >= flash_limit || len > flash_limit - addr) {
+        snprintf(why, why_len, "0x%08lx+%u is outside the %lu bytes of flash", (unsigned long)addr, (unsigned)len,
+                 (unsigned long)flash_limit);
+    } else if (op == flash_op::write && ((addr & 3u) != 0 || (len & 3u) != 0 || len > sizeof(block))) {
+        snprintf(why, why_len, "0x%08lx+%u isn't 4-byte aligned or is over %u bytes", (unsigned long)addr, (unsigned)len,
+                 (unsigned)sizeof(block));
+    } else {
+        return ESP_OK;
+    }
+    return ESP_ERR_INVALID_ARG;
+}
+
+esp_err_t esp32_serial_backend::flash_read(uint32_t addr, uint8_t *buf, size_t len)
+{
+    auto ret = check_flash_range("flash_read", addr, len);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    esp_loader_error_t err = esp_loader_flash_read(&loader, buf, addr, len);
+    if (err != ESP_LOADER_SUCCESS) {
+        ESP_LOGE(TAG, "flash_read: 0x%08lx+%u failed: %s", addr, (unsigned)len, loader_err_str(err));
+    }
+    return loader_err_to_esp(err);
+}
+
+esp_err_t esp32_serial_backend::flash_write(uint32_t addr, const uint8_t *buf, size_t len)
+{
+    auto ret = check_flash_range("flash_write", addr, len);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if ((addr & 3u) != 0 || (len & 3u) != 0 || len > sizeof(block)) {
+        ESP_LOGE(TAG, "flash_write: 0x%08lx+%u must be 4-byte aligned and at most %u bytes", addr, (unsigned)len,
+                 (unsigned)sizeof(block));
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_loader_flash_cfg_t cfg = {
+        .offset = addr,
+        .image_size = (uint32_t)len,
+        .block_size = sizeof(block),
+        .skip_verify = false,
+        ._state = {._sequence_number = 0, ._md5_context = {}},
+    };
+    memcpy(block, buf, len);
+    esp_loader_error_t err = esp_loader_flash_start(&loader, &cfg); // erases the 4 KB sectors it covers
+    if (err == ESP_LOADER_SUCCESS) {
+        err = esp_loader_flash_write(&loader, &cfg, block, len);
+    }
+    if (err == ESP_LOADER_SUCCESS) {
+        err = esp_loader_flash_finish(&loader, &cfg);
+    }
+    if (err != ESP_LOADER_SUCCESS) {
+        ESP_LOGE(TAG, "flash_write: 0x%08lx+%u failed: %s", addr, (unsigned)len, loader_err_str(err));
+    }
+    return loader_err_to_esp(err);
+}
+
+esp_err_t esp32_serial_backend::flash_erase(uint32_t addr, uint32_t count)
+{
+    static constexpr uint32_t SECTOR = 4096;
+    char why[96] = "";
+    auto ret = flash_check(flash_op::erase, addr, count, why, sizeof(why));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "flash_erase: %s", why[0] ? why : esp_err_to_name(ret));
+        return ret;
+    }
+    const uint32_t len = count * SECTOR; // flash_check: fits in the flash
+    esp_loader_error_t err = esp_loader_flash_erase_region(&loader, addr, len);
+    if (err != ESP_LOADER_SUCCESS) {
+        ESP_LOGE(TAG, "flash_erase: 0x%08lx+%u failed: %s", addr, (unsigned)len, loader_err_str(err));
     }
     return loader_err_to_esp(err);
 }

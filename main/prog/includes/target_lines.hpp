@@ -19,6 +19,30 @@ public:
     static void connect();
     static void isolate();
 
+    /**
+     * Connect, read the DP IDCODE (no reset, no halt), isolate. Holds the CPU
+     * at full speed meanwhile, which also keeps light sleep from isolating the
+     * pins mid-probe. The caller must own the target (a job_controller claim).
+     */
+    static esp_err_t probe(uint32_t *idcode);
+
+    /** Drive the target's nRST line (asserted: held in reset). */
+    static void drive_nrst(bool asserted);
+
+    /**
+     * Early in boot, for a trap armed with --connect-under-reset: hold the
+     * target in reset, lines connected, until the trap attaches under reset
+     * (swd_connect_under_reset() lets it go) or end_boot_hold() is called.
+     */
+    static void hold_reset_from_boot();
+    /**
+     * Ends a hold from boot, if there is one: nRST released and the lines
+     * isolated. Called before anything else takes the target (a programming
+     * run, a plain attach) and when the trap's first start doesn't attach.
+     * Any task; only the first call after a hold does anything.
+     */
+    static void end_boot_hold();
+
 private:
     static void set_swdio_pulldowns(bool enable);
 };

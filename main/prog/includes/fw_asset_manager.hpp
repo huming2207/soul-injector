@@ -54,6 +54,18 @@ public:
         return job != nullptr;
     }
 
+    /** Why there is no job after init(). */
+    enum class load_problem : uint8_t {
+        none,         // nothing was ever sent, or the job is loaded
+        missing,      // a job was sent to this probe, but this storage has none
+        not_assigned, // the stored job isn't the one last sent to this probe
+    };
+
+    load_problem problem_at_boot() const
+    {
+        return problem;
+    }
+
     /** Job name, falling back to the variant name. Only valid with has_job(). */
     const char *job_name() const;
 
@@ -75,6 +87,16 @@ public:
     /** Steps run after self tests, or nullptr when there are none. */
     const si_job_Procedure *post_program_steps() const;
 
+    const char *script_path() const;      // nullptr without a script
+
+    const uint8_t *script_sha256() const; // nullptr when not pinned
+
+    uint32_t hook_timeout_ms() const;     // 0: firmware default
+
+    /** What a run leaves the target doing: RESET, RESUME or AS_IS, never DEFAULT. */
+    si_job_RunEnd run_end(bool passed) const;
+    bool script_network() const;
+
     static const constexpr char JOB_PATH[] = "/data/job.pb";
     static const constexpr char STAGED_JOB_PATH[] = "/data/job.pb.new";
     static const constexpr char FIRMWARE_PATH[] = "/data/firmware.bin";
@@ -91,15 +113,24 @@ private:
 
     /** Decode @p path and check its images; nothing is allocated on failure. */
     static esp_err_t decode(const char *path, decoded_job &out);
+    /** The SHA-256 of the job last sent to this probe, kept in NVS. */
+    static bool load_assigned(uint8_t *sha256_out);
+    static esp_err_t save_assigned(const uint8_t *sha256);
     void publish(const decoded_job &decoded, const uint8_t *sha256);
-    static esp_err_t verify_image(const char *path, const uint8_t *pinned_sha256);
+    /** `what`: "script", "firmware" or "image", for the log. */
+    static esp_err_t verify_image(const char *what, const char *path, const uint8_t *pinned_sha256);
     static esp_err_t verify_job_images(const si_job_Job &new_job);
+    static void make_script_path(const si_job_Job &new_job, char *out, size_t len);
     static const si_job_Procedure *non_empty(bool present, const si_job_Procedure &procedure);
 
     si::config::target_config cfg = {};
     si_job_Job *job = nullptr;           // PSRAM; replaced on each successful load
     uint8_t *algo_bin_storage = nullptr; // PSRAM; replaced on each successful load
     uint8_t active_sha256[SHA256_LEN] = {};
+    char script_file[64] = {};          // empty without a script
+    load_problem problem = load_problem::none;
 
+    static const constexpr char NVS_NAMESPACE[] = "si_job";
+    static const constexpr char KEY_ASSIGNED[] = "job_sha256";
     static const constexpr char *TAG = "asset_mgr";
 };
